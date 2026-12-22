@@ -302,3 +302,19 @@ def test_main_missing_file_returns_two(tmp_path, capsys):
     rc = check_main([str(tmp_path / "nonexistent.nc")])
     assert rc == 2
     assert capsys.readouterr().err  # some error message printed
+
+
+def test_in_progress_only_while_stepping_or_running():
+    job = _new_job()
+    assert not job.in_progress            # loaded, not started: setup actions are fine
+    job.step()
+    assert job.in_progress                # stepping: an NC bracket is open
+    job.run()
+    while job.state == CutJob.RUN:
+        job.service()
+    assert job.state == CutJob.DONE and not job.in_progress
+    job.restart()
+    assert not job.in_progress
+    job.run()
+    job.abort()
+    assert job.state == CutJob.ERROR and not job.in_progress

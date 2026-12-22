@@ -366,8 +366,8 @@ class TUI:
         elif key in (ord('t'), ord('T')):
             self._tool_open_dialog()
         elif key in (ord('b'), ord('B')):
-            if self._cut_job or self._jog_armed or self._drill_active:
-                log.warning("Close the NC job and stop jogging/drilling before Z-probing")
+            if (self._cut_job and self._cut_job.in_progress) or self._jog_armed or self._drill_active:
+                log.warning("Z-probe is unavailable while the NC job is running or stepping, or while jogging/drilling")
             elif self._m.active_wcs not in PROBE_SLOTS:
                 log.warning(
                     "Z-probe: select User, EXOFS or G54-G59 coords with c first (active: %s)",
