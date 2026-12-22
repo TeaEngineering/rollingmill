@@ -280,3 +280,23 @@ def test_facing_overhang_zero_puts_the_cutter_edge_flush_with_the_stock_edge(tmp
     p = _facing_project(tmp_path, overhang=-1)
     p.plan_all()
     assert "face" in p.errors
+
+
+def test_engraver_vcarves_like_a_v_bit_and_needs_a_half_angle(tmp_path):
+    from rollingmill import tools as T
+
+    base = dict(name="x", length_mm=38, flute_length_mm=5, shank_diameter_mm=6, flutes=1, feed_mm_min=500,
+                plunge_feed_mm_min=80, spindle_rpm=12000, diameter_mm=3.45)
+    with pytest.raises(ValueError, match="half_angle_deg"):
+        T.Tool(id="e", type="engraver", **base)
+    eng = T.Tool(id="eng", type="engraver", half_angle_deg=20.0, **base).to_dict()
+    vb = {**eng, "id": "vb", "type": "v_bit"}
+    (tmp_path / "a.svg").write_text(SVG)
+    prj = {"svg": "a.svg", "output": "nc", "stock": {"width": 60, "height": 40, "thickness": 12}, "tools": [eng, vb],
+           "operations": [{"id": "e", "type": "vcarve", "layer": "groove", "tool": "eng", "max_depth": 1},
+                          {"id": "v", "type": "vcarve", "layer": "groove", "tool": "vb", "max_depth": 1}]}
+    f = tmp_path / "p.json"
+    f.write_text(json.dumps(prj))
+    p = Project.load(f)
+    pe, pv = p.plan_all()
+    assert not p.errors and pe.stats()["cut_mm"] == pytest.approx(pv.stats()["cut_mm"])

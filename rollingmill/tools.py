@@ -70,8 +70,8 @@ class Tool:
             raise ValueError(f"tool {self.id!r}: plunge_feed_mm_min must be > 0")
         if self.spindle_rpm <= 0:
             raise ValueError(f"tool {self.id!r}: spindle_rpm must be > 0")
-        if self.type == "v_bit" and self.half_angle_deg is None:
-            raise ValueError(f"tool {self.id!r}: v_bit requires half_angle_deg")
+        if self.type in ("v_bit", "engraver") and self.half_angle_deg is None:
+            raise ValueError(f"tool {self.id!r}: {self.type} requires half_angle_deg")
         if self.type == "bull_nose" and self.corner_radius_mm is None:
             raise ValueError(f"tool {self.id!r}: bull_nose requires corner_radius_mm")
         if self.half_angle_deg is not None and not (0 < self.half_angle_deg < 90):
