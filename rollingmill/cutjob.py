@@ -306,6 +306,9 @@ class CutJob:
         self._in_flight     = False
         self._wait_expected = 0
         self._wait_deadline = 0.0
+        self._elapsed_acc   = 0.0            # seconds spent in RUN before the current stretch
+        self._run_t0: Optional[float] = None  # monotonic start of the current RUN stretch
+        self._estimate_s: Optional[float] = None
 
     @classmethod
     def from_bytes(cls, machine: _machine.MDX40A, data: bytes, filename: str = '') -> 'CutJob':
@@ -350,6 +353,25 @@ class CutJob:
     @property
     def in_flight(self) -> bool:
         return self._in_flight
+
+    @property
+    def estimated_s(self) -> float:
+        """Linter's estimated run time for the whole job, in seconds (computed once, lazily)."""
+        if self._estimate_s is None:
+            from .estimate import estimate_time
+            self._estimate_s = estimate_time(self._blocks).total_s
+        return self._estimate_s
+
+    @property
+    def elapsed_s(self) -> float:
+        """Wall-clock seconds spent streaming (RUN state); paused / stepping time is not counted."""
+        live = time.monotonic() - self._run_t0 if self._run_t0 is not None else 0.0
+        return self._elapsed_acc + live
+
+    def _stop_clock(self) -> None:
+        if self._run_t0 is not None:
+            self._elapsed_acc += time.monotonic() - self._run_t0
+            self._run_t0 = None
 
     # Action predicates — each one corresponds to exactly one control method.
     # UI code should ask these rather than inspecting `state` directly.
@@ -399,6 +421,8 @@ class CutJob:
         if not self.can_run:
             return
         self._state = self.RUN
+        if self._run_t0 is None:
+            self._run_t0 = time.monotonic()
         if not self._in_flight:
             self._send_next_or_finish()
 
@@ -415,6 +439,7 @@ class CutJob:
         if not self.can_pause:
             return
         self._state = self.STEP
+        self._stop_clock()
 
     def restart(self) -> None:
         """Rewind to block 0 and return to IDLE. Only allowed when DONE/ERROR
@@ -422,6 +447,8 @@ class CutJob:
         if not self.can_restart:
             return
         self._idx       = 0
+        self._elapsed_acc = 0.0
+        self._run_t0    = None
         self._error     = None
         self._in_flight = False
         self._state     = self.IDLE
@@ -501,6 +528,7 @@ class CutJob:
             self._bracket_open = True
 
     def _close_bracket(self) -> None:
+        self._stop_clock()          # every terminal transition (DONE / ERROR / abort) closes the bracket
         if self._bracket_open:
             self._m.end_nc_job()
             sleep_inhibit.release()

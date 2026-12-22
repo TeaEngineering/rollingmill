@@ -12,10 +12,14 @@ Model:
   * G04 dwells for its X or P value in seconds;
   * G92 redefines the work origin: no motion, it just costs ``min_op_s`` and
     sets the current position to its axis values;
+  * M03/M04 on a stopped spindle costs ``spindle_up_s`` (spindle starts off;
+    M05 stops it). Spin-down is not charged: the time from M05 to the end of
+    motion in the traces is queued motion finishing, not the spindle;
   * every motion or dwell block costs at least ``min_op_s``, as a floor for
     per-block communication/bookkeeping latency;
-  * no acceleration or corner-slowdown model, so files made of many tiny
-    segments will really run slower than this says.
+  * no acceleration or corner-slowdown model; the per-block floor stands in
+    for it. Real runs also vary +/-20-30% with the operator's feed override
+    (see ``feed_override_pct``).
 
 The A axis, G53/G28, feed modes other than units/min and canned cycles are
 not modelled.
@@ -29,10 +33,18 @@ from typing import Optional, Sequence
 
 _MM_PER_INCH = 25.4
 
-# Assumed MDX-40A figures, not measured: override on the command line.
+# MDX-40A figures calibrated against ~28 completed jobs in the USB traces (~/roland); override on the
+# command line.
+#   rapid XY: status-block position samples during G00 top out at ~3000 mm/min.
+#   rapid Z:  the same samples show Z peaking near 1800 mm/min.
+#   min op:   the streamer sends one block per ~130 ms tick, so no block takes less than that to
+#             stream; 0.15 s fits jobs of thousands of tiny moves to within ~5%.
 DEFAULT_RAPID_XY = 3000.0   # mm/min
-DEFAULT_RAPID_Z = 3000.0    # mm/min
-DEFAULT_MIN_OP_S = 0.25
+DEFAULT_RAPID_Z = 1800.0    # mm/min
+DEFAULT_MIN_OP_S = 0.15
+#   spin-up:  after M03 the mill waits 3.7-5.3 s (typically ~4 s) before the first motion; measured
+#             in all 28 jobs as M03 sent -> first CMD_MOVE.
+DEFAULT_SPINDLE_UP_S = 4.0
 
 _WORD = re.compile(r'([A-Za-z])\s*([-+]?(?:\d+\.?\d*|\.\d+))')
 _PAREN_COMMENT = re.compile(r'\([^)]*\)')
@@ -53,6 +65,7 @@ class EstimateOptions:
     rapid_z: float = DEFAULT_RAPID_Z            # mm/min
     feed_override_pct: float = 100.0            # scales programmed F
     min_op_s: float = DEFAULT_MIN_OP_S          # per motion/dwell block floor
+    spindle_up_s: float = DEFAULT_SPINDLE_UP_S  # wait when M03/M04 starts a stopped spindle
 
 
 @dataclass
@@ -64,6 +77,7 @@ class TimeEstimate:
     command_s: float = 0.0                       # non-motion commands (G92)
     path_mm: float = 0.0
     moves: int = 0
+    block_s: list[float] = field(default_factory=list)   # estimated seconds per input block (0 = no motion)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -127,6 +141,7 @@ def estimate_time(
     plane = 17
     mode: Optional[int] = None                   # modal motion G: 0..3
     feed = 0.0                                   # programmed F, units/min
+    spindle_on = False
     warned: set[str] = set()
     source = ''                                  # current block, for warnings
 
@@ -138,10 +153,12 @@ def estimate_time(
     def add(kind: str, seconds: float) -> None:
         seconds = max(seconds, opts.min_op_s)
         est.total_s += seconds
+        est.block_s[-1] += seconds
         setattr(est, kind, getattr(est, kind) + seconds)
         est.moves += kind in ('cutting_s', 'rapid_s')
 
     for line_no, block in enumerate(blocks, start=1):
+        est.block_s.append(0.0)
         source = block.decode('ascii', errors='replace').strip()
         text = _PAREN_COMMENT.sub('', source).split(';', 1)[0].strip()
         if not text or text.startswith(('%', '/')):
@@ -154,6 +171,14 @@ def estimate_time(
                 gcodes.append(float(value))
             else:
                 words[letter] = float(value)
+
+        for m_code in re.findall(r'[Mm]\s*(\d+)', text):
+            m_code = int(m_code)
+            if m_code in (3, 4) and not spindle_on:
+                spindle_on = True
+                add('command_s', opts.spindle_up_s)
+            elif m_code == 5:
+                spindle_on = False
 
         dwell = set_origin = False
         for g in gcodes:

@@ -50,6 +50,7 @@ from .machine import (FLAG_VIEW_LED, FLAG_DOOR, FLAG_SPINDLE, FLAG_CMD_MOVE,
                       STATE_MAP, WCS_SLOT_NAMES)
 from .check import lint_file
 from .trace import Tracer
+from .estimate import format_duration
 from .cutjob import CutJob
 from .probing import PROBE_SLOTS, ZProbe
 
@@ -1373,9 +1374,11 @@ class TUI:
         bar    = '█' * filled + '░' * (bar_w - filled)
 
         err_suffix = f'  {job.error}' if st == CutJob.ERROR and job.error else ''
+        timing = (f' | {format_duration(job.elapsed_s)} of estimated '
+                  f'{format_duration(job.estimated_s)}')
         hdr = (f'  {mode_lbl}  {job.filename}  │  '
                f'Block {idx:4d}/{total:<4d}  [{bar}] {pct:3d}%'
-               f'{err_suffix}')
+               f'{timing}{err_suffix}')
         hdr_attr = CP(_CP_LOG_ERR) | BOLD if st == CutJob.ERROR else CP(_CP_LABEL) | BOLD
         self._put(win, start, 0, hdr, hdr_attr)
 

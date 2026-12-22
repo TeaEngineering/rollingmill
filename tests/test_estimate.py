@@ -47,7 +47,7 @@ def test_radius_arc_matches_center_arc():
 
 def test_min_op_floor_and_dwell():
     e = est("G01 X0.001 F600\nG04 P1\n")
-    assert e.cutting_s == pytest.approx(0.25)
+    assert e.cutting_s == pytest.approx(0.15)
     assert e.dwell_s == pytest.approx(1.0)
 
 
@@ -67,8 +67,23 @@ def test_format_duration():
 def test_g92_is_a_command_not_a_move():
     e = est("G91\nG92X0Y0Z0\nG01 X10 F600\n")
     assert e.warnings == []
-    assert e.command_s == pytest.approx(0.25)
+    assert e.command_s == pytest.approx(0.15)
     assert e.moves == 1
-    assert e.total_s == pytest.approx(0.25 + 1.0)
+    assert e.total_s == pytest.approx(0.15 + 1.0)
     # G92 re-labels the current position without moving
     assert est("G92 X50\nG01 X60 F600\n").path_mm == pytest.approx(10)
+
+
+def test_per_block_seconds_sum_to_total():
+    e = est("G21\nG01 X10 F600\n(comment)\nG04 P1\nG00 Z5\n")
+    assert len(e.block_s) == 5
+    assert sum(e.block_s) == pytest.approx(e.total_s)
+    assert e.block_s[0] == 0 and e.block_s[2] == 0
+
+
+def test_spindle_spin_up_charged_once_per_start():
+    e = est("M03\nM03\nG01 X10 F600\nM05\nM03\n", spindle_up_s=4.0)
+    assert e.command_s == pytest.approx(8.0)          # first M03 and the restart; the duplicate is free
+    assert e.block_s[0] == pytest.approx(4.0) and e.block_s[1] == 0
+    assert sum(e.block_s) == pytest.approx(e.total_s)
+    assert est("M03\n", spindle_up_s=0).total_s == pytest.approx(0.15)   # floor still applies
