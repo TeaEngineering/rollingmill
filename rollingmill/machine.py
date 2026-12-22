@@ -243,6 +243,9 @@ class MachineState:
     z_mm:        float = 0.0
     a_deg:       float = 0.0
     spindle_rpm: int   = 0      # firmware target RPM (state block bytes 20-23)
+    feed_mm_min: int   = 0      # live feed already scaled by the feed override, mm/min (bytes 24-25, uint16)
+    feed_pct:    int   = 100    # feed override % as the firmware holds it (byte 26)
+    spindle_pct: int   = 100    # spindle override % as the firmware holds it (byte 28)
     raw:         bytes = field(default_factory=bytes, repr=False)
 
     @property
@@ -265,6 +268,9 @@ def _decode_state(data: bytes) -> MachineState:
     flags = struct.unpack_from('>I', data, 0)[0]
     x, y, z, a = struct.unpack_from('>4i', data, 4)
     spindle_rpm = struct.unpack_from('>I', data, 20)[0] if len(data) >= 24 else 0
+    feed_mm_min = struct.unpack_from('>H', data, 24)[0] if len(data) >= 26 else 0
+    feed_pct    = data[26] if len(data) >= 27 else 100
+    spindle_pct = data[28] if len(data) >= 29 else 100
     return MachineState(
         flags=flags,
         x_mm=x / 1000.0,
@@ -272,6 +278,9 @@ def _decode_state(data: bytes) -> MachineState:
         z_mm=z / 1000.0,
         a_deg=a / 1000.0,
         spindle_rpm=spindle_rpm,
+        feed_mm_min=feed_mm_min,
+        feed_pct=feed_pct,
+        spindle_pct=spindle_pct,
         raw=data,
     )
 

@@ -16,7 +16,8 @@ Keybindings:
   s          spindle on / off (toggle)
   d          A-axis rotary drilling on / off (toggle; Drill Workpiece dialog)
   < / >      spindle target RPM  −500 / +500
-  - / +      spindle & feed override %  −10 / +10
+  o          select override target: spindle / feed / both (default both)
+  - / +      selected override %  −10 / +10
   c          open coordinate systems dialog (activate / move-to / overwrite)
   m          open Move-To picker (presets + User Specify numeric entry)
   t          open tool diameter offsets dialog
@@ -147,6 +148,19 @@ class _LogBuffer(logging.Handler):
 
 # ── TUI ───────────────────────────────────────────────────────────────────────
 
+OVERRIDE_TARGETS = ('spindle', 'feed', 'both')
+OVR_MIN, OVR_MAX, OVR_GAUGE_W = 10, 200, 20
+
+
+def _override_gauge(pct: int) -> str:
+    """Mini bar for an override % (10–200); a tick marks 100 %."""
+    filled = round(OVR_GAUGE_W * (pct - OVR_MIN) / (OVR_MAX - OVR_MIN))
+    tick = round(OVR_GAUGE_W * (100 - OVR_MIN) / (OVR_MAX - OVR_MIN)) - 1
+    cells = ['█' if i < filled else '░' for i in range(OVR_GAUGE_W)]
+    cells[tick] = '▌' if tick < filled else '┆'
+    return '[' + ''.join(cells) + ']'
+
+
 class TUI:
     def __init__(self, machine: _machine.MDX40A, log_buf: _LogBuffer,
                  tracer: Optional[Tracer] = None):
@@ -154,6 +168,7 @@ class TUI:
         self._log          = log_buf
         self._tracer       = tracer
         self._step_i       = 2           # index into STEPS_LINEAR / STEPS_ROTARY (default 1.0mm / 1.0°)
+        self._ovr_sel      = 2           # override target: 0 spindle, 1 feed, 2 both; `o` cycles
         self._speed_i      = 1           # index into SPEED_PRESETS; `f` cycles (default slow)
         self._moving       : Optional[str] = None   # axis currently jogging (None → idle)
         self._jog_armed    = False                   # True between send_jog() and post-motion settle
@@ -347,6 +362,9 @@ class TUI:
             lin = STEPS_LINEAR[self._step_i]
             rot = STEPS_ROTARY[self._step_i]
             self.annotate(f"KEY {chr(key)}  step={lin}mm/{rot}°")
+        elif key in (ord('o'), ord('O')):
+            self._ovr_sel = (self._ovr_sel + 1) % len(OVERRIDE_TARGETS)
+            self.annotate(f"KEY o  override target={OVERRIDE_TARGETS[self._ovr_sel]}")
         elif key in (ord('s'), ord('S')):
             self._toggle_spindle()
         elif key == ord('<'):
@@ -653,11 +671,15 @@ class TUI:
             self._m.set_target_rpm(new_rpm)
 
     def _adjust_overrides(self, delta: int) -> None:
-        """Adjust spindle speed % and cutting feed % together (+/- keys)."""
-        pct = max(10, min(200, self._m.spindle_speed_pct + delta))
-        self._m.set_spindle_override(pct)
-        self._m.set_cutting_feed(pct)
-        self.annotate(f"KEY +-  override_pct={pct}")
+        """Adjust the override(s) chosen by `o` (spindle, feed or both) by delta %."""
+        sel = self._ovr_sel
+        clamp = lambda v: max(OVR_MIN, min(OVR_MAX, v))
+        if sel in (0, 2):
+            self._m.set_spindle_override(clamp(self._m.spindle_speed_pct + delta))
+        if sel in (1, 2):
+            self._m.set_cutting_feed(clamp(self._m.cutting_feed_pct + delta))
+        self.annotate(f"KEY +-  {OVERRIDE_TARGETS[sel]}  spindle_pct={self._m.spindle_speed_pct} "
+                      f"feed_pct={self._m.cutting_feed_pct}")
 
     # ── Drawing ───────────────────────────────────────────────────────────────
 
@@ -814,30 +836,32 @@ class TUI:
             state_str = STATE_MAP.get(state_num, f'#{state_num}')
             self._put(win, row, 2, f'state  {state_str:<12} ', CP(_CP_LABEL))
 
-        # Row: spindle speed + on/off
-        # Layout: spindle  OFF  live 9000  tgt  9000  ×100% =  9000 RPM  feed 100%  runtime Xh XXm
-        #         RE: actual_rpm = MulDiv(target_rpm, pct, 100) @ update_state_and_coords
-        #         <> keys set the host-side target RPM (sent with SET 0x3006); +- keys set both override %s together
+        # Row: spindle — state, target, override, resulting speed (client-side clamp)
+        # Layout: spindle  ON   target 10,000 RPM  ×150%  → 14,500 RPM capped  DRILL  runtime Xh XXm
+        #         Target = firmware target (state bytes 20-23); % = state byte 28.
+        #         The mill reports no live RPM, so the result is target × % clamped to GET 0x3005.
         row += 1
         if row < height:
             spindle_on  = bool(s.flags & FLAG_SPINDLE)
-            spd_pct     = self._m.spindle_speed_pct
-            feed_pct    = self._m.cutting_feed_pct
-            tgt_rpm     = self._m.spindle_target_rpm
-            actual_rpm  = tgt_rpm * spd_pct // 100
-            live        = s.spindle_rpm
-            live_str    = f'{live:5d}' if live is not None else '    ?'
             state_str   = 'ON ' if spindle_on else 'off'
             state_attr  = (CP(_CP_STATUS) | BOLD) if spindle_on else CP(_CP_LABEL)
+            tgt_rpm     = s.spindle_rpm
+            spd_pct     = s.spindle_pct
+            raw_rpm     = tgt_rpm * spd_pct // 100
+            lo, hi      = self._m.spindle_range or (0, raw_rpm)
+            live_rpm    = max(lo, min(hi, raw_rpm))
+            capped      = ' (max)' if raw_rpm > hi else ' (min)' if raw_rpm < lo else ''
+            ovr_attr    = CP(_CP_VALUE) | (BOLD if spd_pct != 100 else 0)
             self._put(win, row,  2, 'spindle', CP(_CP_LABEL))
             self._put(win, row, 10, state_str, state_attr)
-            self._put(win, row, 14, f'live {live_str}', CP(_CP_VALUE))
-            self._put(win, row, 25, f'tgt {tgt_rpm:5d}', CP(_CP_VALUE))
-            self._put(win, row, 35, f'×{spd_pct:3d}% = {actual_rpm:5d} RPM',
-                      CP(_CP_VALUE) | BOLD)
-            self._put(win, row, 54, f'feed {feed_pct:3d}%', CP(_CP_LABEL))
+            self._put(win, row, 14, f'target {tgt_rpm:,} RPM', CP(_CP_VALUE))
+            self._put(win, row, 34, f'×{spd_pct}%', ovr_attr)
+            if spindle_on:
+                self._put(win, row, 41, f'→ {live_rpm:,} RPM{capped}', CP(_CP_VALUE) | BOLD)
+            else:
+                self._put(win, row, 41, '→ stopped', CP(_CP_LABEL))
             if self._drill_active:
-                self._put(win, row, 66, 'DRILL', CP(_CP_LOG_WARN) | BOLD)
+                self._put(win, row, 64, 'DRILL', CP(_CP_LOG_WARN) | BOLD)
             secs = self._m.spindle_secs
             if secs is not None:
                 h, m = secs // 3600, (secs % 3600) // 60
@@ -846,6 +870,40 @@ class TUI:
                 zt = self._m.z0_sensor_thickness_mm
                 zt_str = f'{zt:.3f}' if zt is not None else '?'
                 self._put(win, row, 73 + len(runtime) + 2, f'Z0 sensor {zt_str} mm', CP(_CP_LABEL))
+
+        # Row: feed — same shape as the spindle row: target ×override → live
+        # Layout: feed           target 450 mm/min  ×200%  → 900 mm/min
+        #         live = state bytes 24-25 (override applied, reported by the mill);
+        #         target is derived as live ÷ override (the mill does not report it).
+        row += 1
+        if row < height:
+            live_f  = s.feed_mm_min
+            f_pct   = s.feed_pct
+            self._put(win, row,  2, 'feed', CP(_CP_LABEL))
+            if live_f:
+                tgt_f = round(live_f * 100 / f_pct) if f_pct else 0
+                self._put(win, row, 14, f'target {tgt_f:,} mm/min', CP(_CP_VALUE))
+                self._put(win, row, 34, f'×{f_pct}%', CP(_CP_VALUE) | (BOLD if f_pct != 100 else 0))
+                self._put(win, row, 41, f'→ {live_f:,} mm/min', CP(_CP_VALUE) | BOLD)
+            else:
+                self._put(win, row, 14, 'idle', CP(_CP_LABEL))
+                self._put(win, row, 34, f'×{f_pct}%', CP(_CP_VALUE) | (BOLD if f_pct != 100 else 0))
+
+        # Row: override gauges (spindle / feed); `o` picks which one +/- adjusts
+        row += 1
+        if row < height:
+            col = 2
+            self._put(win, row, col, 'override', CP(_CP_LABEL))
+            col += 10
+            for i, (name, pct) in enumerate((('spindle', self._m.spindle_speed_pct),
+                                             ('feed',    self._m.cutting_feed_pct))):
+                selected = self._ovr_sel in (i, 2)
+                attr = (CP(_CP_VALUE) | BOLD) if selected else CP(_CP_LABEL)
+                mark = '▶' if selected else ' '
+                text = f'{mark}{name:<7} {_override_gauge(pct)} {pct:3d}%'
+                self._put(win, row, col, text, attr)
+                col += len(text) + 3
+            self._put(win, row, col, f'[o] {OVERRIDE_TARGETS[self._ovr_sel]}', CP(_CP_LABEL))
 
         # Row: rotary axis centreline origin (only shown when rotary is installed)
         rotary_byte = self._m.rotary_extension_byte
@@ -865,7 +923,7 @@ class TUI:
         if ref_row > row + 1:
             key_lines = [
                 '  jog: ←→ X   ↑↓ Y   a/z Z   [] A    f speed (vslow/slow/medium/fast)   1-5 step',
-                '  s spindle   <> RPM   d A-drill   -/+ override%   c coords   m move-to   t tools   b Z-probe   n cmd-mode   q quit',
+                '  s spindle   <> RPM   d A-drill   -/+ override  o feed/speed/both   c coords   m move-to   t tools   b Z-probe   n cmd-mode   q quit',
             ]
             for i, line in enumerate(key_lines):
                 r = ref_row + i
