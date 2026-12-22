@@ -318,3 +318,18 @@ def test_in_progress_only_while_stepping_or_running():
     job.run()
     job.abort()
     assert job.state == CutJob.ERROR and not job.in_progress
+
+
+def test_elapsed_clock_runs_only_while_running(monkeypatch):
+    from rollingmill import cutjob as cj
+
+    now = [100.0]
+    monkeypatch.setattr(cj.time, "monotonic", lambda: now[0])
+    job = cj.CutJob(object(), [b"G01 X1 F600\n"], "x.nc")
+    assert job.elapsed_s == 0 and job.estimated_s > 0
+    job._state, job._run_t0 = job.RUN, now[0]
+    now[0] += 5
+    assert job.elapsed_s == 5
+    job.pause()
+    now[0] += 50                      # paused time is not counted
+    assert job.elapsed_s == 5
