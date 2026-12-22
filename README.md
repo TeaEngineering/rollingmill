@@ -149,6 +149,7 @@ The estimate assumes the tool starts at the workspace origin and moves at the pr
 | `--rapid-z MM_MIN` | 1800 | Z rapid speed (`G00`) |
 | `--feed-override PCT` | 100 | cutting feed override, as set on the TUI with <kbd>-</kbd> / <kbd>+</kbd> |
 | `--min-op SEC` | 0.15 | minimum time for any move or dwell |
+| `--spindle-up SEC` | 4 | wait after `M03`/`M04` starts a stopped spindle (measured: motion begins ~4 s after `M03`) |
 | `--no-estimate` | | lint only |
 
 For example, with the feed override at 80% the same file takes longer:

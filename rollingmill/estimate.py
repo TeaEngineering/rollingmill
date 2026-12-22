@@ -12,6 +12,9 @@ Model:
   * G04 dwells for its X or P value in seconds;
   * G92 redefines the work origin: no motion, it just costs ``min_op_s`` and
     sets the current position to its axis values;
+  * M03/M04 on a stopped spindle costs ``spindle_up_s`` (spindle starts off;
+    M05 stops it). Spin-down is not charged: the time from M05 to the end of
+    motion in the traces is queued motion finishing, not the spindle;
   * every motion or dwell block costs at least ``min_op_s``, as a floor for
     per-block communication/bookkeeping latency;
   * no acceleration or corner-slowdown model; the per-block floor stands in
@@ -39,6 +42,9 @@ _MM_PER_INCH = 25.4
 DEFAULT_RAPID_XY = 3000.0   # mm/min
 DEFAULT_RAPID_Z = 1800.0    # mm/min
 DEFAULT_MIN_OP_S = 0.15
+#   spin-up:  after M03 the mill waits 3.7-5.3 s (typically ~4 s) before the first motion; measured
+#             in all 28 jobs as M03 sent -> first CMD_MOVE.
+DEFAULT_SPINDLE_UP_S = 4.0
 
 _WORD = re.compile(r'([A-Za-z])\s*([-+]?(?:\d+\.?\d*|\.\d+))')
 _PAREN_COMMENT = re.compile(r'\([^)]*\)')
@@ -59,6 +65,7 @@ class EstimateOptions:
     rapid_z: float = DEFAULT_RAPID_Z            # mm/min
     feed_override_pct: float = 100.0            # scales programmed F
     min_op_s: float = DEFAULT_MIN_OP_S          # per motion/dwell block floor
+    spindle_up_s: float = DEFAULT_SPINDLE_UP_S  # wait when M03/M04 starts a stopped spindle
 
 
 @dataclass
@@ -134,6 +141,7 @@ def estimate_time(
     plane = 17
     mode: Optional[int] = None                   # modal motion G: 0..3
     feed = 0.0                                   # programmed F, units/min
+    spindle_on = False
     warned: set[str] = set()
     source = ''                                  # current block, for warnings
 
@@ -163,6 +171,14 @@ def estimate_time(
                 gcodes.append(float(value))
             else:
                 words[letter] = float(value)
+
+        for m_code in re.findall(r'[Mm]\s*(\d+)', text):
+            m_code = int(m_code)
+            if m_code in (3, 4) and not spindle_on:
+                spindle_on = True
+                add('command_s', opts.spindle_up_s)
+            elif m_code == 5:
+                spindle_on = False
 
         dwell = set_origin = False
         for g in gcodes:

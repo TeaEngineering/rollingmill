@@ -19,7 +19,7 @@ from typing import Optional
 
 from .cutjob import NCLintError, NCWarning, load_nc_blocks
 from .estimate import (
-    DEFAULT_MIN_OP_S, DEFAULT_RAPID_XY, DEFAULT_RAPID_Z,
+    DEFAULT_MIN_OP_S, DEFAULT_RAPID_XY, DEFAULT_RAPID_Z, DEFAULT_SPINDLE_UP_S,
     EstimateOptions, estimate_time, format_duration,
 )
 
@@ -131,6 +131,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                         metavar="PCT", help="cutting feed override %% (default %(default)s)")
     parser.add_argument("--min-op", type=float, default=DEFAULT_MIN_OP_S,
                         metavar="SEC", help="minimum time per move/dwell (default %(default)s s)")
+    parser.add_argument("--spindle-up", type=float, default=DEFAULT_SPINDLE_UP_S,
+                        metavar="SEC", help="wait after M03/M04 starts the spindle (default %(default)s s)")
     parser.add_argument("--no-estimate", action="store_true",
                         help="lint only, skip the time estimate")
     try:
@@ -139,7 +141,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return int(exc.code or 0) if isinstance(exc.code, int) else 2
     opts = None if args.no_estimate else EstimateOptions(
         rapid_xy=args.rapid_xy, rapid_z=args.rapid_z,
-        feed_override_pct=args.feed_override, min_op_s=args.min_op,
+        feed_override_pct=args.feed_override, min_op_s=args.min_op, spindle_up_s=args.spindle_up,
     )
     return lint_file(args.filename, opts)
 

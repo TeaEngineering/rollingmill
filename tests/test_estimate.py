@@ -79,3 +79,11 @@ def test_per_block_seconds_sum_to_total():
     assert len(e.block_s) == 5
     assert sum(e.block_s) == pytest.approx(e.total_s)
     assert e.block_s[0] == 0 and e.block_s[2] == 0
+
+
+def test_spindle_spin_up_charged_once_per_start():
+    e = est("M03\nM03\nG01 X10 F600\nM05\nM03\n", spindle_up_s=4.0)
+    assert e.command_s == pytest.approx(8.0)          # first M03 and the restart; the duplicate is free
+    assert e.block_s[0] == pytest.approx(4.0) and e.block_s[1] == 0
+    assert sum(e.block_s) == pytest.approx(e.total_s)
+    assert est("M03\n", spindle_up_s=0).total_s == pytest.approx(0.15)   # floor still applies
