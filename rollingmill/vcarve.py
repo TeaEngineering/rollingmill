@@ -129,6 +129,12 @@ class VCarveOpts:
     preview_pitch_mm: float = 0.25  # preview PNG resolution (mm/px); smaller = larger image
     bit_diameter_mm: float | None = None  # caps the preview's cone footprint radius
     progress: bool = False  # print progress to stdout (set by the CLI; silent as a library)
+    layer: str | None = None  # SVG layer (id / label / label prefix) to carve; None = all visible
+    elements: list[str] | None = None  # within the layer, only these element ids
+    exclude: list[str] | None = None  # within the layer, skip these element ids
+    # When a list is supplied, every point whose required depth exceeded max_depth_mm
+    # (groove wider than the bit can cut) is appended as (x, y, clearance_mm) in machine mm.
+    overwidth: list | None = None
 
 
 # --- rasterisation -----------------------------------------------------------
@@ -566,7 +572,12 @@ def _clearance_polylines_to_toolpaths(polys, opts: VCarveOpts) -> list[ToolPath]
     Depth = clearance/tan(t); Y is flipped to the bed; short faint features are
     floored to ``--min-depth``; optional ``--fill-arcs`` fits circular runs."""
     out: list[ToolPath] = []
+    tan_t = math.tan(math.radians(opts.half_angle_deg))
     for pl in polys:
+        if opts.overwidth is not None:
+            for (x, y, clr) in pl:
+                if clr / tan_t > opts.max_depth_mm + 1e-9:
+                    opts.overwidth.append((opts.x0 + x, opts.y0 + (opts.page_h_mm - y), clr))
         raw = [
             (opts.x0 + x, opts.y0 + (opts.page_h_mm - y), _depth_from_clearance(clr, opts))
             for (x, y, clr) in pl
@@ -744,10 +755,18 @@ class StrokeSpec:
     subpath_curves: list[list[bool]] = field(default_factory=list)
 
 
-def _svg_shapes(svg_path: Path):
-    """Yield rendered (non-defs) shape elements from ``svg_path``, in mm."""
+def _svg_shapes(svg_path: Path, layer=None, elements=None, exclude=None):
+    """Yield rendered (non-defs) shape elements from ``svg_path``, in mm.
+
+    The SVG is first reduced to ``layer`` (if given) and its ``<text>`` is turned
+    into outlines (see :mod:`rollingmill.cam.svgprep`); hidden elements are skipped."""
+    import io
+
+    from rollingmill.cam import svgprep
+
     svgelements = _require_svg()
-    svg = svgelements.SVG.parse(str(svg_path), reify=True, ppi=_PPI_MM)
+    markup = svgprep.prepare_svg(svg_path, layer=layer, elements=elements, exclude=exclude)
+    svg = svgelements.SVG.parse(io.StringIO(markup), reify=True, ppi=_PPI_MM)
     for e in svg.elements():
         if isinstance(e, svgelements.Shape) and not isinstance(
             e, (svgelements.SVG, svgelements.Group)
@@ -1177,6 +1196,10 @@ def _stroke_toolpaths(spec: StrokeSpec, opts: VCarveOpts) -> list[ToolPath]:
     """Centreline groove (with arc fitting) + join/cap sharpening spurs."""
     r = spec.width_mm / 2.0
     depth = _depth_from_clearance(r, opts)
+    if opts.overwidth is not None and r / math.tan(math.radians(opts.half_angle_deg)) > opts.max_depth_mm + 1e-9:
+        for sp in spec.subpaths:
+            for (x, y) in sp[:: max(1, len(sp) // 40)]:
+                opts.overwidth.append((opts.x0 + x, opts.y0 + (opts.page_h_mm - y), r))
 
     def flip(x, y):
         return (opts.x0 + x, opts.y0 + (opts.page_h_mm - y))
@@ -1252,7 +1275,7 @@ def parse_svg_features(
     stroke_ids: set[str] = set()
     strokes: list[StrokeSpec] = []
     fill_elems: list[tuple[str, list[list[tuple[float, float]]]]] = []
-    for _svgelements, e in _svg_shapes(svg_path):
+    for _svgelements, e in _svg_shapes(svg_path, opts.layer, opts.elements, opts.exclude):
         kind = _classify(e)
         if kind == "fill":
             eid = e.values.get("id") or f"fill{len(fill_elems)}"
@@ -1589,7 +1612,7 @@ def main(argv: list[str] | None = None) -> int:
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--svg", type=Path, help="Input SVG (rendered via Inkscape)")
     src.add_argument("--png", type=Path, help="Pre-rendered black-on-white mask PNG")
-    p.add_argument("--out", type=Path, required=True, help="Output .gcode path")
+    p.add_argument("--out", type=Path, default=None, help="Output .gcode path")
     p.add_argument("--page-w", type=float, default=300.0, help="Page width mm (default 300)")
     p.add_argument("--page-h", type=float, default=300.0, help="Page height mm (default 300)")
     p.add_argument("--pitch", type=float, default=0.05,
@@ -1623,7 +1646,24 @@ def main(argv: list[str] | None = None) -> int:
                    help="Preview PNG resolution mm/px (default 0.25; smaller = larger image)")
     p.add_argument("--quiet", action="store_true", help="Suppress progress output")
     p.add_argument("--tool", default=None, help="Tool id/name; supplies half-angle, feeds, RPM defaults")
+    p.add_argument("--layer", default=None,
+                   help="Only carve this SVG layer (id, label, or label prefix such as '03')")
+    p.add_argument("--element", action="append", default=None, metavar="ID",
+                   help="Within the layer, only carve this element id (repeatable)")
+    p.add_argument("--exclude", action="append", default=None, metavar="ID",
+                   help="Within the layer, skip this element id (repeatable)")
+    p.add_argument("--list-layers", action="store_true", help="List the SVG's layers and exit")
     args = p.parse_args(argv)
+    if args.list_layers:
+        from rollingmill.cam import svgprep
+
+        if not args.svg:
+            p.error("--list-layers needs --svg")
+        for lyr in svgprep.list_layers(args.svg):
+            print(f"{lyr.id:28} {'(hidden) ' if lyr.hidden else '         '}{lyr.label}")
+        return 0
+    if args.out is None:
+        p.error("--out is required")
 
     tool = None
     if args.tool is not None:
@@ -1668,6 +1708,9 @@ def main(argv: list[str] | None = None) -> int:
         preview_pitch_mm=args.preview_pitch,
         bit_diameter_mm=(tool.diameter_mm if tool is not None else None),
         progress=not args.quiet,
+        layer=args.layer,
+        elements=args.element,
+        exclude=args.exclude,
     )
     if args.pitch <= 0:
         p.error("--pitch must be > 0")

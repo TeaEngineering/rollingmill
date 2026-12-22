@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>rollingmill CAM</title>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.173.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.173.0/examples/jsm/"}}</script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#1d2126; --panel:#262b32; --line:#3a414b; --text:#dfe4ea; --dim:#8b95a3; --acc:#5aa9ff; --warn:#f0b34a; --err:#ff6b6b; }
+  * { box-sizing:border-box; }
+  html,body { height:100%; margin:0; background:var(--bg); color:var(--text); font:13px/1.4 -apple-system,Segoe UI,Roboto,sans-serif; }
+  #app { display:grid; grid-template-columns:340px 1fr; grid-template-rows:1fr 230px; height:100%; }
+  #side { grid-row:1 / span 2; background:var(--panel); border-right:1px solid var(--line); overflow:auto; }
+  #main { position:relative; overflow:hidden; }
+  #bottom { background:var(--panel); border-top:1px solid var(--line); overflow:auto; padding:8px 12px; }
+  h2 { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); margin:0; padding:10px 12px 4px; }
+  .sec { border-bottom:1px solid var(--line); padding-bottom:8px; }
+  .row { display:flex; align-items:center; gap:8px; padding:4px 12px; cursor:pointer; }
+  .row:hover { background:#2e353d; } .row.sel { background:#263c58; }
+  .chip { width:10px; height:10px; border-radius:2px; flex:none; }
+  .grow { flex:1; min-width:0; } .ell { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .dim { color:var(--dim); } .warn { color:var(--warn); } .err { color:var(--err); }
+  .badge { font-size:10px; padding:1px 5px; border-radius:8px; background:#39424d; color:var(--dim); }
+  .card { margin:4px 12px; padding:6px 8px; border:1px solid var(--line); border-radius:6px; display:flex; gap:8px; align-items:center; }
+  .card.used { border-color:#4f7fb3; } .card svg { flex:none; }
+  #toolbar { position:absolute; top:8px; left:8px; display:flex; gap:6px; z-index:5; flex-wrap:wrap; }
+  #toolbar label, #tabs button { background:#262b32cc; border:1px solid var(--line); border-radius:5px; padding:3px 8px; cursor:pointer; user-select:none; color:var(--text); font:inherit; }
+  #tabs { position:absolute; top:8px; right:8px; z-index:5; display:flex; gap:4px; }
+  #tabs button.on { background:#263c58; border-color:var(--acc); }
+  svg#plan { width:100%; height:100%; background:#14171a; cursor:grab; } svg#plan:active { cursor:grabbing; }
+  #gl, #gtext { position:absolute; inset:0; display:none; } #gtext { overflow:auto; background:#14171a; padding:12px; margin:0; white-space:pre; font:12px/1.35 ui-monospace,Menlo,monospace; }
+  pre.j { margin:4px 0; padding:6px; background:#1b1f24; border-radius:4px; overflow:auto; max-height:120px; }
+  table { border-collapse:collapse; } td { padding:1px 10px 1px 0; vertical-align:top; } td:first-child { color:var(--dim); }
+  #glbar { position:absolute; top:8px; left:8px; z-index:6; display:flex; flex-wrap:wrap; gap:6px; max-width:calc(100% - 330px); }
+  #glbar label, #glbar button { background:#262b32e6; border:1px solid var(--line); border-radius:5px; padding:3px 8px; cursor:pointer; user-select:none; color:var(--text); font:inherit; display:flex; align-items:center; gap:5px; }
+  .legend { position:absolute; bottom:8px; left:8px; background:#262b32cc; border:1px solid var(--line); border-radius:5px; padding:4px 8px; font-size:11px; z-index:5; }
+  .grad { display:inline-block; width:90px; height:8px; vertical-align:middle; background:linear-gradient(90deg,#ffe66d,#ff9f1c,#e5383b,#6a0572,#1a1a40); border-radius:3px; }
+  a { color:var(--acc); }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="side"></div>
+  <div id="main">
+    <div id="toolbar"></div>
+    <div id="tabs"><button data-tab="plan" class="on">Plan</button><button data-tab="gl">G-code 3D</button><button data-tab="gtext">G-code</button></div>
+    <svg id="plan"><g id="cam"><g id="world" transform="scale(1,-1)"></g></g></svg>
+    <div id="gl"><div id="glbar"></div></div>
+    <pre id="gtext"></pre>
+    <div class="legend" id="legend"></div>
+  </div>
+  <div id="bottom"></div>
+</div>
+
+<script src="vendor/g_code_parser.js"></script>
+<script>
+const $ = (s, el=document) => el.querySelector(s);
+const NS = 'http://www.w3.org/2000/svg';
+const PALETTE = ['#4cc9f0','#f72585','#b8f35b','#ffb703','#9d4edd','#2ec4b6','#ff6b6b','#8ecae6','#e9c46a','#80ed99'];
+const S = { proj:null, sel:null, opVis:{}, layerVis:{}, plans:{}, layerSvg:{}, tab:'plan',
+  tog:{ origin:true, stock:true, layers:true, regions:true, paths:true, rapids:false, depth:false, swath:true }, sig:'', glSel:new Set(), glCache:{}, glRapids:true, glOrder:[] };
+const q = (o, tag, attrs={}) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); o && o.appendChild(e); return e; };
+const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const col = i => PALETTE[i % PALETTE.length];
+
+async function jget(u) { const r = await fetch(u); return r.json(); }
+
+async function load(keep=false) {
+  const p = await jget('/api/project');
+  S.proj = p; S.plans = {}; S.layerSvg = {}; S.glCache = {};
+  if (p.error && !p.operations) { $('#side').innerHTML = `<h2>Error</h2><div class="row err">${esc(p.error)}</div>`; return; }
+  p.operations.forEach(o => { if (!(o.id in S.opVis)) S.opVis[o.id] = true; });
+  p.layers.forEach(l => { if (!(l.id in S.layerVis)) S.layerVis[l.id] = false; });
+  if (!S.sel || !p.operations.find(o => o.id === S.sel)) S.sel = p.operations[0]?.id || null;
+  S.sig = (p.sig||[]).join(',');
+  drawSide(); drawToolbar(); await render(); drawDetail();
+  if (!keep) fit();
+  if (S.tab !== 'plan') loadGcode();  // project changed on disk: refresh the G-code view in place
+}
+
+function toolIcon(t) {
+  const w = 26, h = 44, d = Math.min(t.diameter_mm, 8) * 2.6;
+  const x0 = (w - d) / 2;
+  let body;
+  if (t.type === 'v_bit' || t.type === 'engraver') body = `<polygon points="${x0},4 ${x0+d},4 ${w/2},${h-4}" fill="#9fb4c9"/>`;
+  else if (t.type === 'ball_nose') body = `<path d="M${x0},4 H${x0+d} V${h-4-d/2} A${d/2},${d/2} 0 0 1 ${x0},${h-4-d/2} Z" fill="#9fb4c9"/>`;
+  else body = `<rect x="${x0}" y="4" width="${d}" height="${h-8}" fill="#9fb4c9"/>`;
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${body}</svg>`;
+}
+
+function drawSide() {
+  const p = S.proj, st = p.stock;
+  let h = `<h2>Project</h2><div class="sec"><div class="row"><div class="grow"><b>${esc(p.name)}</b><div class="dim">${st.width.toFixed(0)} × ${st.height.toFixed(1)} × ${st.thickness} mm ${esc(st.material||'')} · Z0 ${st.z_zero} · ${esc(st.workspace||'')}</div><div class="dim ell" title="${esc(p.svg.path)}">${esc(p.svg.path.split('/').pop())} (${p.svg.w.toFixed(1)} × ${p.svg.h.toFixed(1)} mm)</div></div></div></div>`;
+  const su = p.setup;
+  h += `<h2>Setup (same for every op)</h2><div class="sec"><div class="row"><div class="grow"><b>${esc(su.workspace)}</b> X0 Y0 = ${esc(su.xy)}<div>Z0 = ${esc(su.z)}</div><div class="dim">${su.tool_changes} tool change(s): re-touch Z0 after each</div>${su.warnings.map(w=>`<div class="warn">⚠ ${esc(w)}</div>`).join('')}</div></div></div>`;
+  h += `<h2>Operations (in order)</h2><div class="sec">`;
+  p.operations.forEach((o, i) => {
+    const w = o.warnings.length;
+    if (o.tool_change) h += `<div class="row dim" style="cursor:default;padding-top:6px">⟳ ${i ? 'Tool change' : 'Load tool'}: <b>${esc(o.tool.id)}</b> · set Z0 on stock top</div>`;
+    h += `<div class="row ${o.id===S.sel?'sel':''}" data-op="${o.id}"><input type="checkbox" data-vis="${o.id}" ${S.opVis[o.id]?'checked':''}><span class="chip" style="background:${col(i)}"></span>
+      <div class="grow"><div class="ell">${String(i+1).padStart(2,'0')} ${esc(o.id)} ${w?`<span class="warn" title="${esc(o.warnings.join('\n'))}">⚠${w}</span>`:''}</div>
+      <div class="dim ell">${o.type} · ${esc(o.tool.id)} · ${o.layer||''} · ${o.stats.est_minutes} min</div></div></div>`;
+  });
+  for (const [id, msg] of Object.entries(p.errors||{})) h += `<div class="row err" title="${esc(msg)}">✖ ${esc(id)}: ${esc(msg.slice(0,90))}</div>`;
+  h += `</div><h2>SVG layers</h2><div class="sec">`;
+  p.layers.forEach(l => h += `<div class="row"><input type="checkbox" data-lay="${l.id}" ${S.layerVis[l.id]?'checked':''}><div class="grow ell ${l.hidden?'dim':''}" title="${esc(l.label)}">${esc(l.id)} <span class="dim">${esc(l.label.slice(0,40))}${l.hidden?' (hidden)':''}</span></div></div>`);
+  h += `</div><h2>Tool library</h2><div class="sec">`;
+  p.tools.forEach(t => h += `<div class="card ${t.used?'used':''}">${toolIcon(t)}<div class="grow"><b>${esc(t.id)}</b> ${t.used?'<span class="badge">used</span>':''}<div class="dim">${t.type.replace('_',' ')}${t.half_angle_deg?` ${(t.half_angle_deg*2)}°`:''} · Ø${t.diameter_mm} · flute ${t.flute_length_mm}</div><div class="dim">${t.feed_mm_min}/${t.plunge_feed_mm_min} mm/min · ${t.spindle_rpm} rpm</div></div></div>`);
+  $('#side').innerHTML = h + '</div>';
+  $('#side').querySelectorAll('[data-op]').forEach(e => e.onclick = ev => { if (ev.target.type === 'checkbox') return; S.sel = e.dataset.op; if (ev.metaKey || ev.ctrlKey || ev.shiftKey) { S.glSel.has(S.sel) ? S.glSel.delete(S.sel) : S.glSel.add(S.sel); } else S.glSel = new Set([S.sel]); drawSide(); render(); drawDetail(); if (S.tab !== 'plan') loadGcode(); });
+  $('#side').querySelectorAll('[data-vis]').forEach(e => e.onchange = () => { S.opVis[e.dataset.vis] = e.checked; render(); });
+  $('#side').querySelectorAll('[data-lay]').forEach(e => e.onchange = () => { S.layerVis[e.dataset.lay] = e.checked; render(); });
+}
+
+function drawToolbar() {
+  const items = [['origin','Origin'],['stock','Stock'],['layers','SVG layers on'],['regions','Regions'],['paths','Toolpaths'],['rapids','Rapids'],['swath','Tool swath'],['depth','Colour by depth']];
+  $('#toolbar').innerHTML = items.map(([k,n]) => `<label><input type="checkbox" data-t="${k}" ${S.tog[k]?'checked':''}> ${n}</label>`).join('') + `<label id="fitbtn">Fit</label>`;
+  $('#toolbar').querySelectorAll('[data-t]').forEach(e => e.onchange = () => { S.tog[e.dataset.t] = e.checked; render(); });
+  $('#fitbtn').onclick = fit;
+}
+
+async function getPlan(id) { if (!S.plans[id]) S.plans[id] = await jget('/api/plan/' + id); return S.plans[id]; }
+async function getLayer(id) { if (!S.layerSvg[id]) S.layerSvg[id] = await (await fetch('/api/layer/' + id)).text(); return S.layerSvg[id]; }
+
+const depthCol = z => { const t = Math.min(1, Math.max(0, -z / (S.proj.stock.thickness > 0 ? 12 : 12))); const st = ['#ffe66d','#ff9f1c','#e5383b','#6a0572','#1a1a40'], n = st.length - 1, i = Math.min(n - 1, Math.floor(t * n)); return mix(st[i], st[i+1], t * n - i); };
+function mix(a, b, f) { const p = h => [1,3,5].map(i => parseInt(h.substr(i,2),16)); const A = p(a), B = p(b); return '#' + A.map((v,i) => Math.round(v + (B[i]-v)*f).toString(16).padStart(2,'0')).join(''); }
+const ptsAttr = pts => pts.map(p => p[0] + ',' + p[1]).join(' ');
+
+function drawOrigin(w) {
+  const g = q(w, 'g', { 'pointer-events':'none' }), L = 16, su = S.proj.setup;
+  q(g, 'line', { x1:-4, y1:0, x2:L, y2:0, stroke:'#ff5555', 'stroke-width':.7 });
+  q(g, 'line', { x1:0, y1:-4, x2:0, y2:L, stroke:'#55dd55', 'stroke-width':.7 });
+  q(g, 'polygon', { points:`${L},0 ${L-3},1.4 ${L-3},-1.4`, fill:'#ff5555' });
+  q(g, 'polygon', { points:`0,${L} 1.4,${L-3} -1.4,${L-3}`, fill:'#55dd55' });
+  q(g, 'circle', { cx:0, cy:0, r:2, fill:'#14171a', stroke:'#fff', 'stroke-width':.6 });
+  q(g, 'circle', { cx:0, cy:0, r:.6, fill:'#fff' });
+  const label = (x, y, txt, fill='#fff', sz=3.4, bold=false) => { const t = q(q(g, 'g', { transform:`translate(${x},${y}) scale(1,-1)` }), 'text', { x:0, y:0, fill, 'font-size':sz, 'font-weight':bold?700:400, 'font-family':'sans-serif' }); t.textContent = txt; };
+  label(3, -4.5, `${su.workspace}  X0 Y0`, '#fff', 3.6, true);
+  label(3, -8.5, 'Z0 = stock top', '#cfd6df');
+  label(L + 1.5, -1, 'X+', '#ff8c8c'); label(-1.2, L + 4.5, 'Y+', '#8cff8c');
+}
+
+async function render() {
+  const w = $('#world'); w.innerHTML = '';
+  const p = S.proj; if (!p) return;
+  const st = p.stock;
+  if (S.tog.stock) q(w, 'rect', { x:0, y:0, width:st.width, height:st.height, fill:'#3b2f22', stroke:'#8a6a45', 'stroke-width':.6 });
+  if (S.tog.origin) drawOrigin(w);
+  if (S.tog.layers) for (const l of p.layers) if (S.layerVis[l.id]) {
+    const doc = new DOMParser().parseFromString(await getLayer(l.id), 'image/svg+xml');
+    const g = q(w, 'g', { transform:`translate(${st.svg_origin[0]},${st.svg_origin[1] + p.svg.h}) scale(1,-1)`, opacity:.55 });
+    doc.documentElement.querySelectorAll(':scope > g').forEach(n => g.appendChild(document.importNode(n, true)));
+  }
+  let legendHtml = '';
+  for (let i = 0; i < p.operations.length; i++) {
+    const o = p.operations[i]; if (!S.opVis[o.id]) continue;
+    const plan = await getPlan(o.id), c = col(i), isSel = o.id === S.sel, dim = S.sel && !isSel ? .35 : 1;
+    const g = q(w, 'g', { opacity: dim });
+    if (S.tog.regions) for (const [name, polys] of Object.entries(plan.regions)) {
+      const style = { target:{fill:c, 'fill-opacity':.12, stroke:c, 'stroke-opacity':.5}, excess:{fill:'#ff4d4d', 'fill-opacity':.35, stroke:'#ff4d4d'}, cleared:{fill:'none', stroke:c, 'stroke-dasharray':'1.5 1'}, toolpath:{fill:'none', stroke:c, 'stroke-opacity':.4, 'stroke-dasharray':'3 2'} }[name] || { fill:'none', stroke:c };
+      for (const poly of polys) q(g, 'path', Object.assign({ d: poly.map(r => 'M' + r.map(pt => pt.join(',')).join('L') + 'Z').join(''), 'fill-rule':'evenodd', 'stroke-width':.25 }, style));
+    }
+    if (S.tog.swath && isSel && plan.tool.type !== 'v_bit') for (const pa of plan.paths) q(g, 'polyline', { points: ptsAttr(pa.pts), fill:'none', stroke:c, 'stroke-opacity':.12, 'stroke-width': plan.tool.diameter_mm, 'stroke-linejoin':'round', 'stroke-linecap':'round' });
+    if (S.tog.paths) for (const pa of plan.paths) {
+      if (S.tog.depth) { for (let k = 0; k < pa.pts.length - 1; k++) q(g, 'line', { x1:pa.pts[k][0], y1:pa.pts[k][1], x2:pa.pts[k+1][0], y2:pa.pts[k+1][1], stroke: depthCol(pa.pts[k+1][2]), 'stroke-width': isSel ? .35 : .25 }); }
+      else q(g, 'polyline', { points: ptsAttr(pa.pts), fill:'none', stroke:c, 'stroke-width': isSel ? .35 : .22, 'stroke-linejoin':'round' });
+    }
+    if (S.tog.rapids) for (const r of plan.rapids) q(g, 'line', { x1:r[0][0], y1:r[0][1], x2:r[1][0], y2:r[1][1], stroke:'#fff', 'stroke-opacity':.35, 'stroke-width':.15, 'stroke-dasharray':'1 1' });
+  }
+  $('#legend').innerHTML = S.tog.depth ? `depth: 0 <span class="grad"></span> 12+ mm` : `Y up · mm · ${p.operations.filter(o=>S.opVis[o.id]).length} op(s) shown`;
+}
+
+function drawDetail() {
+  const p = S.proj, o = p?.operations.find(x => x.id === S.sel);
+  if (!o) { $('#bottom').innerHTML = '<span class="dim">No operation selected.</span>'; return; }
+  const sk = Object.entries(o.stats).map(([k,v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+  const par = Object.entries(o.params).filter(([k]) => !['id','type','label'].includes(k)).map(([k,v]) => `<tr><td>${esc(k)}</td><td>${esc(JSON.stringify(v))}</td></tr>`).join('');
+  $('#bottom').innerHTML = `<div style="display:flex;gap:28px;flex-wrap:wrap"><div><b>${esc(o.label)}</b> <span class="badge">${o.type}</span><table style="margin-top:6px">${par}</table></div>
+    <div><b>Tool</b> ${esc(o.tool.id)}<table style="margin-top:6px"><tr><td>type</td><td>${o.tool.type}${o.tool.half_angle_deg?' '+o.tool.half_angle_deg*2+'°':''}</td></tr><tr><td>Ø</td><td>${o.tool.diameter_mm} mm</td></tr><tr><td>flute</td><td>${o.tool.flute_length_mm} mm</td></tr><tr><td>feed</td><td>${o.params.feed||o.tool.feed_mm_min} / ${o.params.plunge_feed||o.tool.plunge_feed_mm_min}</td></tr></table><b style="display:block;margin-top:8px">Stats</b><table>${sk}</table></div>
+    <div style="min-width:280px;flex:1"><b>Warnings & notes</b>${o.warnings.map(w=>`<div class="warn">⚠ ${esc(w)}</div>`).join('')}${o.notes.map(w=>`<div class="dim">• ${esc(w)}</div>`).join('')||''}
+    <div style="margin-top:8px"><a href="/api/nc/${o.id}.nc" download="${o.id}.nc">download .nc</a> · output dir: <span class="dim">${esc(S.proj.output_dir)}</span></div></div></div>`;
+}
+
+// ---- pan / zoom
+let view = { x:0, y:0, w:100, h:100 };
+function setView() { $('#plan').setAttribute('viewBox', `${view.x} ${view.y} ${view.w} ${view.h}`); }
+function fit() {
+  const st = S.proj.stock, r = $('#plan').getBoundingClientRect(), m = 12, asp = r.width / r.height;
+  let w = st.width + 2*m, h = st.height + 2*m; if (w / h < asp) w = h * asp; else h = w / asp;
+  view = { x: st.width/2 - w/2, y: -st.height/2 - h/2, w, h }; setView();
+}
+(() => {
+  const svg = $('#plan'); let drag = null;
+  svg.addEventListener('wheel', e => { e.preventDefault(); const r = svg.getBoundingClientRect(), f = Math.exp(e.deltaY * .0015);
+    const mx = view.x + (e.clientX - r.left) / r.width * view.w, my = view.y + (e.clientY - r.top) / r.height * view.h;
+    view.w *= f; view.h *= f; view.x = mx - (e.clientX - r.left) / r.width * view.w; view.y = my - (e.clientY - r.top) / r.height * view.h; setView(); }, { passive:false });
+  svg.addEventListener('pointerdown', e => { drag = { x:e.clientX, y:e.clientY, vx:view.x, vy:view.y }; svg.setPointerCapture(e.pointerId); });
+  svg.addEventListener('pointermove', e => { if (!drag) return; const r = svg.getBoundingClientRect(); view.x = drag.vx - (e.clientX - drag.x) / r.width * view.w; view.y = drag.vy - (e.clientY - drag.y) / r.height * view.h; setView(); });
+  svg.addEventListener('pointerup', () => drag = null);
+  window.addEventListener('resize', () => S.proj && fit());
+})();
+
+// ---- G-code tabs: one persistent three.js scene; selections only swap the toolpath lines, the camera is never reset
+const GL = { ready:false, THREE:null, scene:null, cam:null, ren:null, ctl:null, stat:null, paths:null, sig:null, running:false };
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
+  S.tab = b.dataset.tab; document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x === b));
+  $('#plan').style.display = S.tab === 'plan' ? '' : 'none'; $('#gl').style.display = S.tab === 'gl' ? 'block' : 'none'; $('#gtext').style.display = S.tab === 'gtext' ? 'block' : 'none';
+  $('#toolbar').style.display = S.tab === 'plan' ? '' : 'none';
+  if (S.tab !== 'plan') loadGcode();
+});
+async function loadGcode() {
+  if (!S.sel) return;
+  if (S.tab === 'gtext') { $('#gtext').textContent = await (await fetch('/api/nc/' + S.sel + '.nc')).text(); return; }
+  try { await glUpdate(); } catch (e) { $('#gl').insertAdjacentHTML('beforeend', `<div class="row err" style="position:absolute;top:60px;left:8px">3D view needs three.js from a CDN (offline?): ${esc(e.message)}</div>`); }
+}
+async function glMoves(id) {
+  if (!S.glCache[id]) {
+    const mv = parseGCode(await (await fetch('/api/nc/' + id + '.nc')).text()), cut = [], rap = []; let prev = null;
+    for (const m of mv) { const pt = [m.X, m.Y, m.Z]; if (prev && m.command) (m.command === 'G0' ? rap : cut).push(...prev, ...pt); prev = pt; }
+    S.glCache[id] = { cut:new Float32Array(cut), rap:new Float32Array(rap) };
+  }
+  return S.glCache[id];
+}
+async function glInit() {
+  if (GL.ready) return;
+  const THREE = await import('three'), { OrbitControls } = await import('three/addons/controls/OrbitControls.js');
+  GL.THREE = THREE; const host = $('#gl'), r = host.getBoundingClientRect(), st = S.proj.stock;
+  GL.scene = new THREE.Scene();
+  GL.cam = new THREE.PerspectiveCamera(40, r.width / r.height, 1, 5000); GL.cam.up.set(0, 0, 1);
+  GL.ren = new THREE.WebGLRenderer({ antialias:true }); GL.ren.setSize(r.width, r.height); GL.ren.setClearColor(0x14171a); host.appendChild(GL.ren.domElement);
+  GL.ctl = new OrbitControls(GL.cam, GL.ren.domElement);
+  glResetView();
+  new ResizeObserver(() => { const q = host.getBoundingClientRect(); if (q.width > 0) { GL.ren.setSize(q.width, q.height); GL.cam.aspect = q.width / q.height; GL.cam.updateProjectionMatrix(); } }).observe(host);
+  GL.ready = true;
+}
+function glResetView() {
+  const st = S.proj.stock; GL.cam.position.set(st.width / 2, -st.height * 0.6, st.width * 0.9); GL.ctl.target.set(st.width / 2, st.height / 2, -st.thickness / 2); GL.ctl.update();
+}
+function glDispose(o) { o.traverse(c => { c.geometry?.dispose(); c.material?.map?.dispose(); c.material?.dispose(); }); }
+function glStatic() {  // stock + origin; rebuilt when the project changes, camera untouched
+  const T = GL.THREE, st = S.proj.stock;
+  if (GL.stat) { GL.scene.remove(GL.stat); glDispose(GL.stat); }
+  const g = GL.stat = new T.Group();
+  const box = new T.Mesh(new T.BoxGeometry(st.width, st.height, st.thickness), new T.MeshBasicMaterial({ color:0x3b2f22, transparent:true, opacity:.35 }));
+  box.position.set(st.width / 2, st.height / 2, -st.thickness / 2); g.add(box);
+  g.add(new T.AxesHelper(30)); g.add(new T.Mesh(new T.SphereGeometry(1.8, 16, 12), new T.MeshBasicMaterial({ color:0xffffff })));
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 128; const c2 = cv.getContext('2d');
+  c2.fillStyle = '#fff'; c2.font = 'bold 44px sans-serif'; c2.fillText(S.proj.setup.workspace + ' X0 Y0 Z0', 8, 52); c2.fillStyle = '#cfd6df'; c2.font = '34px sans-serif'; c2.fillText('Z0 = stock top', 8, 100);
+  const sp = new T.Sprite(new T.SpriteMaterial({ map:new T.CanvasTexture(cv), depthTest:false })); sp.scale.set(44, 11, 1); sp.position.set(24, -8, 8); g.add(sp);
+  GL.scene.add(g);
+}
+function glBar() {
+  const ops = S.proj.operations;
+  $('#glbar').innerHTML = ops.map((o, i) => `<label title="${esc(o.label)}"><input type="checkbox" data-gl="${o.id}" ${S.glSel.has(o.id) ? 'checked' : ''}><span class="chip" style="background:${col(i)}"></span>${String(i + 1).padStart(2, '0')} ${esc(o.id)}</label>`).join('')
+    + `<button id="glall">All</button><button id="glnone">None</button><label><input type="checkbox" id="glrap" ${S.glRapids ? 'checked' : ''}> Rapids</label><button id="glreset">Reset view</button>`;
+  $('#glbar').querySelectorAll('[data-gl]').forEach(e => e.onchange = () => { e.checked ? S.glSel.add(e.dataset.gl) : S.glSel.delete(e.dataset.gl); glUpdate(); });
+  $('#glall').onclick = () => { S.glSel = new Set(ops.map(o => o.id)); glUpdate(); };
+  $('#glnone').onclick = () => { S.glSel = new Set(); glUpdate(); };
+  $('#glrap').onchange = e => { S.glRapids = e.target.checked; glUpdate(); };
+  $('#glreset').onclick = glResetView;
+}
+async function glUpdate() {
+  await glInit();
+  const T = GL.THREE, ids = new Set(S.proj.operations.map(o => o.id));
+  S.glSel = new Set([...S.glSel].filter(id => ids.has(id)));
+  if (!S.glSel.size && S.sel && !GL.touched) S.glSel.add(S.sel);
+  GL.touched = true;
+  if (GL.sig !== S.sig) { glStatic(); GL.sig = S.sig; }
+  glBar();
+  if (GL.paths) { GL.scene.remove(GL.paths); glDispose(GL.paths); }
+  const grp = GL.paths = new T.Group();
+  for (const [i, o] of S.proj.operations.entries()) {
+    if (!S.glSel.has(o.id)) continue;
+    const m = await glMoves(o.id), mk = (a, c, op) => { const g = new T.BufferGeometry(); g.setAttribute('position', new T.BufferAttribute(a, 3)); return new T.LineSegments(g, new T.LineBasicMaterial({ color:c, transparent:op < 1, opacity:op })); };
+    grp.add(mk(m.cut, new T.Color(col(i)), 1));
+    if (S.glRapids) grp.add(mk(m.rap, 0x555b66, .6));
+  }
+  GL.scene.add(grp);
+  if (!GL.running) { GL.running = true; (function loop() { if (S.tab !== 'gl') { GL.running = false; return; } GL.ctl.update(); GL.ren.render(GL.scene, GL.cam); requestAnimationFrame(loop); })(); }
+}
+
+// ---- live reload when the project / svg / tool library change on disk
+setInterval(async () => { try { const s = await jget('/api/status'); if (S.sig && s.sig.join(',') !== S.sig) load(true); } catch (e) {} }, 2000);
+load();
+</script>
+</body>
+</html>

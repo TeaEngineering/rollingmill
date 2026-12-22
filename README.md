@@ -402,3 +402,29 @@ See also
 * [10maurycy10/gcode2rml](https://github.com/10maurycy10/gcode2rml) can translate g-code to RML
 * [fibasile/pi.mill](https://github.com/fibasile/pi.mill) can stream RML over serial ports to the MDX15/MDX20 previous generation
 
+
+## CAM projects (`rollingmill.cam`)
+
+A project JSON describes the stock and an ordered list of operations; each one is planned into an abstract toolpath
+(rapid / line / arc plus the regions it works on), then post-processed to one MDX `.nc` file per operation.
+
+```
+pip install -e '.[cam]'
+python -m rollingmill.cam.build project.json        # writes <output>/NN_<op id>.nc and lints them
+python -m rollingmill.cam.serve project.json        # web UI on http://127.0.0.1:8765/
+```
+
+Operation types: `vcarve` (medial carve of a layer, strokes at constant depth), `pocket` (flat clear of a layer, or
+of a V-carve's over-width area via `"region": {"from_vcarve": "<id>"}`), `profile` (inside/outside/on, `"depth": "through"`,
+optional `tabs`), `roundover` (ball nose, `radius`). Each takes `layer` (id or Inkscape label) and optionally
+`elements` / `exclude` (SVG element ids). `<text>` is rendered to outlines automatically, so the SVG stays editable.
+Tools come from `~/.rollingmill/tools.json` plus an inline `tools` list in the project.
+
+V-carves cap their depth at the tool's flute length / `max_depth`. Where a shape is wider than the bit can cut, the
+op warns and by default (`"overwidth": "flat"`) follows the contour of the unreachable core at the capped depth, so the groove walls still reach the outline and the core is left as a raised midrib (`"clamp"` just flattens the groove floor along the midline), and exposes the
+unreachable area as the `excess` region for a pocket op to clear.
+
+A V-carve can also take `"join_to": "<layer>"` (e.g. `"border"`): grooves that end on the edge of that layer's stroked groove start instead on its centreline at its depth, so the two grooves open into each other without a ridge.
+
+The same layer selection works on the standalone tool: `python -m rollingmill.vcarve --list-layers x.svg`,
+`--layer NAME`, `--element ID`, `--exclude ID`.

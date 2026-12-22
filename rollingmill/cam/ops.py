@@ -1,0 +1,638 @@
+"""Operation planners: layer geometry + tool + parameters -> :class:`OpPlan`."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+from shapely.geometry import LineString, Polygon
+from shapely.geometry.polygon import orient
+from shapely.ops import unary_union
+
+from rollingmill.cam.ir import Builder, OpPlan
+from rollingmill.cam.layers import LayerGeom, load_layer, svg_size_mm
+from rollingmill.tools import Tool
+
+OP_TYPES = ("vcarve", "pocket", "profile", "roundover")
+
+
+@dataclass
+class Context:
+    svg: Path
+    stock_w: float
+    stock_h: float
+    thickness: float
+    svg_origin: tuple[float, float]
+    z_safe: float
+    tools: dict[str, Tool]
+    page_w: float = 0.0
+    page_h: float = 0.0
+    _geoms: dict | None = None
+
+    def __post_init__(self):
+        self.page_w, self.page_h = svg_size_mm(self.svg)
+        self._geoms = {}
+
+    def layer(self, name: str | None, elements=None, exclude=None) -> LayerGeom:
+        key = (name, tuple(elements or ()), tuple(exclude or ()))
+        if key not in self._geoms:
+            self._geoms[key] = load_layer(
+                self.svg, self.page_h, self.svg_origin[0], self.svg_origin[1], name, elements, exclude
+            )
+        return self._geoms[key]
+
+    def tool(self, op: dict) -> Tool:
+        tid = op.get("tool")
+        if tid not in self.tools:
+            raise ValueError(f"operation {op.get('id')!r}: unknown tool {tid!r} (known: {sorted(self.tools)})")
+        return self.tools[tid]
+
+
+# --- helpers -------------------------------------------------------------------
+
+
+def _polys(g) -> list[Polygon]:
+    if g is None or g.is_empty:
+        return []
+    if isinstance(g, Polygon):
+        return [g]
+    return [p for p in getattr(g, "geoms", []) for p in _polys(p)]
+
+
+def _rings(g, cw: bool = True) -> list[list[tuple[float, float]]]:
+    """Closed rings of ``g`` as point lists. Exteriors run CW and holes CCW when ``cw`` (climb)."""
+    out = []
+    for p in _polys(g):
+        p = orient(p, sign=-1.0 if cw else 1.0)  # sign=-1 -> exterior CW, holes CCW
+        out.append(list(p.exterior.coords))
+        out += [list(h.coords) for h in p.interiors]
+    return out
+
+
+def _rotate_to(ring: list[tuple[float, float]], at: tuple[float, float]) -> list[tuple[float, float]]:
+    pts = ring[:-1]
+    i = min(range(len(pts)), key=lambda k: (pts[k][0] - at[0]) ** 2 + (pts[k][1] - at[1]) ** 2)
+    pts = pts[i:] + pts[:i]
+    return pts + [pts[0]]
+
+
+def _emit_polyline(b: Builder, pts, z_of, arc_tol: float = 0.02, line_tol: float = 0.01, arcs: bool = True) -> None:
+    """Cut a polyline (first point == current position) at constant ``z`` using arc fitting."""
+    from rollingmill.vcarve import _fit_arcs
+
+    if arcs:
+        # The arc fitter only tests polyline *vertices*; long straight edges with few vertices can be
+        # mistaken for an arc that bows away from them. Densify so every chord is checked.
+        pts = _densify(pts, 0.25)
+    if arcs and len(pts) >= 4:
+        vidx, amap = _fit_arcs(pts, arc_tol, line_tol)
+    else:
+        vidx, amap = list(range(len(pts))), {}
+    verts = [pts[i] for i in vidx]
+    for i in range(len(verts) - 1):
+        x, y = verts[i + 1]
+        z = z_of(x, y)
+        a = amap.get(i)
+        if a is not None:
+            b.arc(x, y, z, a[0], a[1], a[2])
+        else:
+            b.line(x, y, z)
+
+
+def _densify(pts, step: float):
+    out = [pts[0]]
+    for a, b in zip(pts, pts[1:], strict=False):
+        n = max(1, math.ceil(math.dist(a, b) / step))
+        out += [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(1, n + 1)]
+    return out
+
+
+def _cut_ring(b: Builder, ring, z: float, link_ok=None) -> None:
+    """Cut one closed ring at depth ``z``: link/plunge to its start, then run it."""
+    start = ring[0]
+    if b.pos is None or (abs(b.pos[0] - start[0]) > 1e-6 or abs(b.pos[1] - start[1]) > 1e-6):
+        if b.pos is not None and b.pos[2] <= z + 1e-6 and link_ok is not None and link_ok((b.pos[0], b.pos[1]), start):
+            b.line(start[0], start[1], z)
+        else:
+            b.move_to_xy(*start)
+            b.rapid(start[0], start[1], min(b.z_safe, 0.5))
+            b.plunge_to(z)
+    elif b.pos[2] > z + 1e-6:
+        b.plunge_to(z)
+    _emit_polyline(b, ring, lambda x, y: z)
+
+
+def _levels(depth: float, step: float) -> list[float]:
+    n = max(1, math.ceil(depth / step - 1e-9))
+    return [-min(depth, (k + 1) * step) for k in range(n)]
+
+
+def _new_plan(op: dict, ctx: Context, tool: Tool, label: str) -> tuple[OpPlan, Builder]:
+    feed = float(op.get("feed", tool.feed_mm_min))
+    plunge = float(op.get("plunge_feed", tool.plunge_feed_mm_min))
+    plan = OpPlan(
+        id=op["id"],
+        type=op["type"],
+        label=label,
+        tool=tool,
+        layer=op.get("layer"),
+        params={k: v for k, v in op.items()},
+        z_safe=ctx.z_safe,
+        spindle_rpm=int(op.get("spindle_rpm", tool.spindle_rpm)),
+    )
+    return plan, Builder(plan, ctx.z_safe, feed, plunge)
+
+
+def _step(op: dict, tool: Tool, default: float) -> float:
+    return float(op.get("stepdown", tool.max_doc_mm or default))
+
+
+# --- V-carve -----------------------------------------------------------------------
+
+
+def plan_vcarve(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
+    from rollingmill import vcarve as vc
+
+    tool = ctx.tool(op)
+    if tool.type not in ("v_bit", "engraver"):
+        raise ValueError(f"{op['id']}: vcarve needs a v_bit/engraver tool, got {tool.type}")
+    plan, b = _new_plan(op, ctx, tool, op.get("label") or f"V-carve {op.get('layer') or 'all layers'}")
+    tan_t = math.tan(math.radians(tool.half_angle_deg))
+    want = float(op.get("max_depth", 3.0))
+    caps = {"requested max_depth": want, "tool flute length": tool.flute_length_mm, "bit radius at tip": tool.diameter_mm / 2 / tan_t}
+    eff = min(caps.values())
+    if eff < want - 1e-9:
+        limiter = min(caps, key=caps.get)
+        plan.warnings.append(f"max depth limited to {eff:.2f} mm by the {limiter} (asked {want:.2f} mm)")
+    stepdown = _step(op, tool, 0.6)
+    over: list = []
+    opts = vc.VCarveOpts(
+        page_w_mm=ctx.page_w,
+        page_h_mm=ctx.page_h,
+        half_angle_deg=tool.half_angle_deg,
+        max_depth_mm=eff,
+        min_depth_mm=float(op.get("min_depth", 0.0)),
+        stepdown_mm=stepdown,
+        x0=ctx.svg_origin[0],
+        y0=ctx.svg_origin[1],
+        feed=b.feed,
+        plunge_feed=b.plunge,
+        z_safe=ctx.z_safe,
+        medial_step_mm=float(op.get("medial_step", 0.15)),
+        fill_arcs=bool(op.get("fill_arcs", False)),
+        markers=False,
+        layer=op.get("layer"),
+        elements=op.get("elements"),
+        exclude=op.get("exclude"),
+        overwidth=over,
+    )
+    _ids, strokes, fill_elems = vc.parse_svg_features(ctx.svg, opts)
+    paths = vc.build_fill_toolpaths(fill_elems, opts) if fill_elems else []
+    for spec in strokes:
+        paths += vc._stroke_toolpaths(spec, opts)
+
+    geom = ctx.layer(op.get("layer"), op.get("elements"), op.get("exclude"))
+    r_cap = eff * tan_t
+    plan.regions["target"] = unary_union([geom.fills, *geom.closed]) if (not geom.fills.is_empty or geom.closed) else Polygon()
+    excess = geom.fills.buffer(-r_cap) if not geom.fills.is_empty else Polygon()
+    mode = op.get("overwidth", "flat")
+    if over:
+        worst = max(c for _x, _y, c in over)
+        n_fill = 0 if excess.is_empty else len(_polys(excess))
+        plan.warnings.append(
+            f"{len(over)} groove points are wider than the {tool.id} can cut: needs up to "
+            f"{worst / tan_t:.1f} mm depth (clearance {worst:.1f} mm) but the cap is {eff:.2f} mm "
+            f"(clearance {r_cap:.2f} mm). "
+            + (
+                "V passes follow the contour of the unreachable core at the capped depth, so the groove walls still reach the "
+                "outline; the core is left raised (a midrib) unless cleared with a pocket op "
+                f'{{"region": {{"from_vcarve": "{op["id"]}"}}}}.'
+                if mode == "flat"
+                else "Clamped to a flat groove floor along the midline only: nothing is cut around the unreachable core, "
+                'so the groove edges stop short of the outline. Use "overwidth": "flat" to cut its contour.'
+            )
+        )
+        plan.regions["excess"] = excess
+        plan.notes.append(f"{n_fill} region(s) exceed the cutter's reach (excess area {excess.area:.1f} mm²)")
+    plan.params["effective_max_depth"] = eff
+    plan.params["excess_inset"] = r_cap
+
+    join_layer = op.get("join_to")
+    if join_layer:
+        paths = _join_to_stroke(
+            paths, ctx.layer(join_layer), tan_t, eff, plan, join_layer, float(op.get("join_reach", 0.35)), geom.fills
+        )
+    if mode == "flat" and over:
+        paths = _flat_mode(paths, excess, eff, opts, vc, geom.fills.boundary, tan_t)
+    paths = vc._order_paths(paths)
+
+    pos = None
+    for gi, path in enumerate(paths):
+        passes = list(vc._passes_for(path, opts))
+        for k, (seg, arcs) in enumerate(passes):
+            b.group(f"groove {gi + 1} pass {k + 1}/{len(passes)}", "groove")
+            sx, sy, sz = seg[0]
+            if k == 0 or pos is None or abs(pos[0] - sx) > 1e-6 or abs(pos[1] - sy) > 1e-6:
+                b.move_to_xy(sx, sy)
+                b.rapid(sx, sy, min(ctx.z_safe, 0.5))
+            b.plunge_to(sz) if abs((b.pos[2] if b.pos else 0) - sz) > 1e-9 else None
+            for i in range(len(seg) - 1):
+                x, y, z = seg[i + 1]
+                a = arcs.get(i)
+                if a is not None:
+                    b.arc(x, y, z, a[0], a[1], a[2])
+                else:
+                    b.line(x, y, z)
+            pos = (seg[-1][0], seg[-1][1])
+        b.retract()
+        pos = None
+    return plan
+
+
+def _join_to_stroke(paths, g, tan_t, eff, plan, name, tol, art=None):
+    """Start grooves that end on the edge of a stroke layer (e.g. the border) from that stroke's centreline.
+
+    A fill that merely touches the edge of a stroked groove ends in a ramp up to the surface, which leaves a
+    V-shaped ridge between the two grooves. Here the path is extended onto the stroke's centreline at the
+    stroke's own groove depth, then eases to the stem's depth, so the two grooves open into each other.
+    """
+    from shapely.geometry import LineString, Point
+    from shapely.ops import nearest_points
+
+    if g.stroke_width is None or (not g.closed and not g.lines):
+        plan.warnings.append(f"join_to {name!r}: that layer has no stroked paths to join to")
+        return paths
+    cl = unary_union([*[p.boundary for p in g.closed], *g.lines])
+    hw = g.stroke_width / 2
+    d_b = min(hw / tan_t, eff)
+
+    allowed = unary_union([cl.buffer(hw), art]).buffer(0.4) if art is not None and not art.is_empty else cl.buffer(hw + 1)
+
+    def head(pts):
+        x, y, _ = pts[0]
+        d = cl.distance(Point(x, y))
+        if d > hw + tol or d < 1e-6 or len(pts) < 2:
+            return pts, False
+        # the stem's own depth: deepest point within the first 3 mm of the path
+        run, cmax = 0.0, pts[0][2]
+        for a, b in zip(pts, pts[1:], strict=False):
+            run += math.dist(a[:2], b[:2])
+            if run > 3.0:
+                break
+            cmax = max(cmax, b[2])
+        d_start = min(d_b, cmax)
+        k = 0
+        while k < len(pts) and pts[k][2] < d_start - 1e-9:
+            k += 1
+        if k >= len(pts) or d_start <= 1e-6:
+            return pts, False
+        q = nearest_points(cl, Point(x, y))[0]
+        # preferred: straight from the border centreline to the first stem point already as deep as the border
+        deeper = next((i for i, pt in enumerate(pts) if pt[2] >= d_b - 1e-9), None)
+        if deeper is not None and deeper > 0:
+            if allowed.contains(LineString([(q.x, q.y), pts[deeper][:2]])):
+                return [(q.x, q.y, d_b), *pts[deeper:]], True
+        # otherwise keep the stem's own ramp vertices, levelled to the groove depth, and drop onto the centreline
+        q = _ray_hit(cl, pts, 6.0) or q
+        return [(q.x, q.y, d_b), *[(px, py, d_start) for px, py, _ in pts[:k]], *pts[k:]], True
+
+    out, n = [], 0
+    for p in paths:
+        if p.arcs:  # arc-fitted groove: only plain polylines are rewritten
+            out.append(p)
+            continue
+        pts, a = head(list(p.pts))
+        pts, b = head(pts[::-1])
+        pts = pts[::-1]
+        n += a + b
+        out.append(type(p)(pts) if (a or b) else p)
+    if n:
+        plan.notes.append(f"{n} groove end(s) joined to the {name} groove at {d_b:.2f} mm depth")
+    return out
+
+
+def _ray_hit(cl, pts, reach):
+    """Where the path, continued past its first point along its own heading, first meets ``cl`` (or None)."""
+    from shapely.geometry import LineString, Point
+
+    x, y, _ = pts[0]
+    ref = next((p for p in pts[1:] if math.dist(p[:2], (x, y)) >= 0.5), None)
+    if ref is None:
+        return None
+    dx, dy = x - ref[0], y - ref[1]
+    n = math.hypot(dx, dy)
+    ray = LineString([(x, y), (x + dx / n * reach, y + dy / n * reach)])
+    hit = ray.intersection(cl)
+    if hit.is_empty:
+        return None
+    parts = list(getattr(hit, "geoms", [hit]))
+    pt = min((q for q in parts if q.geom_type == "Point"), key=lambda q: q.distance(Point(x, y)), default=None)
+    return pt
+
+
+def _flat_mode(paths, excess, eff, opts, vc, boundary=None, tan_t=1.0):
+    """Keep only the part of each medial path shallower than the cap, then add the capped-depth rim.
+
+    A segment that crosses the cap is cut at the crossing (depth is linear along a segment), so
+    ramps run all the way down to where they meet the rim contour instead of stopping short.
+    """
+    full = eff - 1e-6
+    kept = []
+    for p in paths:
+        run: list = []
+        pts = p.pts
+        for k, pt in enumerate(pts):
+            if pt[2] < full:
+                if not run and k > 0 and pts[k - 1][2] >= full:
+                    run.append(_cross(pts[k - 1], pt, eff, boundary, tan_t))  # re-entering from the capped zone
+                run.append(pt)
+                continue
+            if run:  # leaving: end the ramp exactly at the cap
+                run.append(_cross(run[-1], pt, eff, boundary, tan_t))
+                if len(run) >= 2:
+                    kept.append(vc.ToolPath(run))
+                run = []
+        if len(run) >= 2:
+            kept.append(vc.ToolPath(run))
+    for ring in _rings(excess):
+        kept.append(_rim_toolpath(vc, ring, eff))
+    return kept
+
+
+def _rim_toolpath(vc, ring, z: float, arc_tol: float = 0.02, line_tol: float = 0.01):
+    """Constant-depth rim ring as a ToolPath, with straight runs merged and circular runs fitted to arcs.
+
+    The shapely ring has a vertex every ~0.05 mm; streamed one block each the mill never builds a
+    look-ahead queue and stalls, so decimate to ``line_tol`` / ``arc_tol`` first.
+    """
+    pts = _densify(ring, 0.25)  # the arc fitter only tests vertices: make sure every chord is checked
+    if len(pts) >= 4:
+        vidx, arcs = vc._fit_arcs(pts, arc_tol, line_tol)
+    else:
+        vidx, arcs = list(range(len(pts))), {}
+    return vc.ToolPath([(pts[i][0], pts[i][1], z) for i in vidx], arcs)
+
+
+def _cross(a, b, z, boundary=None, tan_t=1.0):
+    """Point on segment a->b where the groove depth reaches ``z``.
+
+    Vertex depths are already clamped at the cap, so the true clearance beyond the cap is unknown:
+    when the shape boundary is given, bisect on the real distance to it (depth = distance / tan).
+    The end of the segment that is under the cap is ``a`` or ``b`` (whichever has depth < z).
+    """
+    lo, hi = (a, b) if a[2] < b[2] else (b, a)  # lo: under the cap, hi: at/over it
+    if boundary is not None:
+        from shapely.geometry import Point
+
+        t0, t1 = 0.0, 1.0  # parameter along lo -> hi
+        for _ in range(30):
+            tm = (t0 + t1) / 2
+            x, y = lo[0] + tm * (hi[0] - lo[0]), lo[1] + tm * (hi[1] - lo[1])
+            if boundary.distance(Point(x, y)) / tan_t >= z:
+                t1 = tm
+            else:
+                t0 = tm
+        t = t1
+    else:
+        t = (z - lo[2]) / (hi[2] - lo[2]) if hi[2] != lo[2] else 1.0
+    t = min(1.0, max(0.0, t))
+    return (lo[0] + t * (hi[0] - lo[0]), lo[1] + t * (hi[1] - lo[1]), z)
+
+
+# --- Pocket --------------------------------------------------------------------------
+
+
+def plan_pocket(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
+    tool = ctx.tool(op)
+    if tool.type not in ("end_mill", "bull_nose", "ball_nose"):
+        raise ValueError(f"{op['id']}: pocket needs an end mill, got {tool.type}")
+    region = op.get("region") or {}
+    src = None
+    mask = None
+    depth = op.get("depth")
+    if "from_vcarve" in region:
+        ids = region["from_vcarve"]
+        ids = [ids] if isinstance(ids, str) else list(ids)
+        srcs = [prior.get(i) for i in ids]
+        if not ids or any(sp is None or "excess" not in sp.regions for sp in srcs):
+            raise ValueError(
+                f"{op['id']}: region.from_vcarve {ids!r} must name earlier vcarve ops that have over-width regions"
+            )
+        src = srcs[0]
+        target = unary_union([sp.regions["excess"] for sp in srcs])
+        depths = {round(sp.params["effective_max_depth"], 6) for sp in srcs}
+        if depth is None and len(depths) > 1:
+            raise ValueError(f"{op['id']}: sources have different max depths {sorted(depths)}; give an explicit depth or split the op")
+        depth = depth if depth is not None else srcs[0].params["effective_max_depth"]
+        label = op.get("label") or "Clear over-width area of " + ", ".join(ids)
+    elif "uncleared_by" in region:
+        src = prior.get(region["uncleared_by"])
+        if src is None or "cleared" not in src.regions:
+            raise ValueError(f"{op['id']}: region.uncleared_by {region['uncleared_by']!r} must name an earlier pocket op")
+        target = src.regions["target"]
+        left = target.difference(src.regions["cleared"]).buffer(-0.02).buffer(0.02)  # ignore numeric slivers
+        mask = left
+        depth = depth if depth is not None else src.params.get("effective_depth")
+        label = op.get("label") or f"Corner cleanup after {src.id}"
+    else:
+        g = ctx.layer(op.get("layer"), op.get("elements"), op.get("exclude"))
+        target = g.shapes
+        label = op.get("label") or f"Pocket {op.get('layer')}"
+    if depth is None:
+        raise ValueError(f"{op['id']}: pocket needs a depth")
+    depth = float(depth)
+    plan, b = _new_plan(op, ctx, tool, label)
+    plan.params["effective_depth"] = depth
+    plan.regions["target"] = target
+    r = tool.diameter_mm / 2
+    allowance = float(op.get("allowance", 0.0)) + float(region.get("inset", 0.0))
+    centers = target.buffer(-(r + allowance))
+    if mask is not None:
+        centers = centers.intersection(mask.buffer(r + 0.02))
+    if centers.is_empty:
+        plan.warnings.append(f"region is narrower than the {tool.diameter_mm} mm tool; nothing to cut")
+        return plan
+    cleared = centers.buffer(r)
+    if mask is not None:
+        cleared = cleared.union(src.regions["cleared"])
+    plan.regions["cleared"] = cleared
+    miss = target.difference(cleared).buffer(-0.02).buffer(0.02)
+    if miss.area > 0.05:
+        plan.regions["uncleared"] = miss
+        plan.notes.append(
+            f"{miss.area:.1f} mm2 of the region is out of reach of the {tool.diameter_mm:g} mm tool (sharp corners)"
+            + ("; add a smaller-tool pocket with region.uncleared_by to clean them up" if mask is None else "")
+        )
+    step = float(op.get("stepover", 0.45)) * tool.diameter_mm
+    rings_by_level: list = []
+    cur = centers
+    while not cur.is_empty:
+        rings_by_level.append(cur)
+        cur = cur.buffer(-step)
+    # cut inner -> outer so the last pass is the finishing pass along the wall
+    sequence = []
+    for lvl in reversed(rings_by_level):
+        sequence += _rings(lvl, cw=not op.get("conventional", False))
+    # coverage guard: bands between rings are <= stepover*dia < dia, fine.
+    stepdown = _step(op, tool, 0.5)
+    safe = centers.buffer(1e-4)
+
+    def link_ok(a, bb):
+        return safe.contains(LineString([a, bb]))
+
+    levels = _levels(depth, stepdown)
+    for li, z in enumerate(levels):
+        for ri, ring in enumerate(sequence):
+            b.group(f"level {li + 1}/{len(levels)} ring {ri + 1}", "ring")
+            ring = _rotate_to(ring, b.pos[:2]) if b.pos else ring
+            _cut_ring(b, ring, z, link_ok)
+        b.retract()
+    plan.notes.append(f"{len(levels)} level(s) x {len(sequence)} ring(s), stepover {step:.2f} mm")
+    return plan
+
+
+# --- Profile --------------------------------------------------------------------------
+
+
+def _tabbed_points(ring, z: float, floor: float, tabs: dict):
+    """Ring vertices as (x, y, z) with ``count`` tabs: z rises to ``floor`` over a 45 deg ramp, holds for ``width``.
+
+    Breakpoints are inserted exactly at every tab edge (rings often have long straight edges with no
+    vertex inside a tab), so each tab is always cut.
+    """
+    seg = [math.dist(ring[i], ring[i + 1]) for i in range(len(ring) - 1)]
+    total = sum(seg)
+    n, w = int(tabs.get("count", 4)), float(tabs.get("width", 6.0))
+    h = max(0.01, floor - z) if floor > z else 0.01  # rise
+    ramp = float(tabs.get("ramp", h))  # horizontal length of each ramp (default 45 deg)
+    centers = [(k + 0.5) * total / n for k in range(n)]
+
+    def zf(sv: float) -> float:
+        best = z
+        for c in centers:
+            d = abs(sv - c)
+            if d <= w / 2:
+                best = max(best, floor)
+            elif d < w / 2 + ramp:
+                best = max(best, z + (floor - z) * (1 - (d - w / 2) / ramp))
+        return best
+
+    marks = {0.0, total}
+    for c in centers:
+        marks |= {c - w / 2 - ramp, c - w / 2, c + w / 2, c + w / 2 + ramp}
+    cum = [0.0]
+    for d in seg:
+        cum.append(cum[-1] + d)
+    marks |= set(cum)
+    out = []
+    j = 0
+    for sv in sorted(m for m in marks if -1e-9 <= m <= total + 1e-9):
+        while j < len(seg) - 1 and cum[j + 1] < sv - 1e-12:
+            j += 1
+        t = 0.0 if seg[j] == 0 else min(1.0, max(0.0, (sv - cum[j]) / seg[j]))
+        a, b = ring[j], ring[j + 1]
+        pt = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+        if not out or math.dist(out[-1][:2], pt) > 1e-6:
+            out.append((pt[0], pt[1], zf(sv)))
+    return out
+
+
+def plan_profile(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
+    tool = ctx.tool(op)
+    if tool.type not in ("end_mill", "bull_nose"):
+        raise ValueError(f"{op['id']}: profile needs a flat end mill, got {tool.type}")
+    plan, b = _new_plan(op, ctx, tool, op.get("label") or f"Profile {op.get('layer')} ({op.get('side', 'outside')})")
+    g = ctx.layer(op.get("layer"), op.get("elements"), op.get("exclude"))
+    shapes = g.shapes
+    if shapes.is_empty:
+        raise ValueError(f"{op['id']}: layer {op.get('layer')!r} has no closed shapes to profile")
+    plan.regions["target"] = shapes
+    side = op.get("side", "outside")
+    r = tool.diameter_mm / 2 + float(op.get("allowance", 0.0))
+    off = shapes.buffer(r, join_style="round") if side == "outside" else shapes.buffer(-r, join_style="round") if side == "inside" else shapes
+    depth = op.get("depth", "through")
+    depth = ctx.thickness + float(op.get("breakthrough", 0.3)) if depth == "through" else float(depth)
+    if depth > ctx.thickness + 1.0:
+        plan.warnings.append(f"depth {depth:.2f} mm is deeper than the stock ({ctx.thickness:.2f} mm)")
+    plan.regions["toolpath"] = off
+    tabs = op.get("tabs")
+    floor = -(min(depth, ctx.thickness) - float(tabs["height"])) if tabs else None  # tab = `height` of stock left
+    stepdown = _step(op, tool, 1.0)
+    levels = _levels(depth, stepdown)
+    rings = _rings(off, cw=not op.get("conventional", False))
+    for ri, ring in enumerate(rings):
+        for li, z in enumerate(levels):
+            b.group(f"loop {ri + 1} level {li + 1}/{len(levels)}", "contour")
+            ring = _rotate_to(ring, b.pos[:2]) if (b.pos and li == 0) else ring if li else ring
+            tabbed = tabs is not None and z < floor - 1e-9
+            if tabbed:
+                zs = _tabbed_points(ring, z, floor, tabs)
+                start = zs[0]
+                if b.pos is None or li == 0:
+                    b.move_to_xy(start[0], start[1])
+                    b.rapid(start[0], start[1], min(ctx.z_safe, 0.5))
+                    b.plunge_to(start[2])
+                elif abs(b.pos[2] - start[2]) > 1e-9:
+                    b.plunge_to(start[2])
+                for x, y, zz in zs[1:]:
+                    b.line(x, y, zz)
+            else:
+                _cut_ring(b, ring, z)
+        b.retract()
+    plan.notes.append(f"{len(rings)} loop(s), {len(levels)} level(s), side={side}")
+    if tabs:
+        plan.notes.append(f"{tabs.get('count', 4)} tabs, {tabs.get('width', 6)} mm wide, {tabs['height']} mm high")
+    return plan
+
+
+# --- Roundover -------------------------------------------------------------------------
+
+
+def plan_roundover(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
+    tool = ctx.tool(op)
+    if tool.type != "ball_nose":
+        raise ValueError(f"{op['id']}: roundover needs a ball_nose tool, got {tool.type}")
+    plan, b = _new_plan(op, ctx, tool, op.get("label") or f"Roundover R{op.get('radius')} on {op.get('layer')}")
+    R = float(op["radius"])
+    rb = tool.diameter_mm / 2
+    if R + rb > ctx.thickness:
+        plan.warnings.append(f"roundover radius + ball radius ({R + rb:.1f} mm) exceeds stock thickness {ctx.thickness} mm")
+    g = ctx.layer(op.get("layer"), op.get("elements"), op.get("exclude"))
+    shapes = g.shapes
+    if shapes.is_empty:
+        raise ValueError(f"{op['id']}: layer {op.get('layer')!r} has no closed shapes")
+    plan.regions["target"] = shapes
+    step_deg = float(op.get("step_deg", 5.0))
+    n = max(2, math.ceil(90.0 / step_deg))
+    spots = []
+    for k in range(1, n + 1):  # theta=0 only touches the surface; start one step in
+        th = math.radians(90.0 * k / n)
+        dist = R - (R + rb) * math.sin(th)  # tool-centre offset inside the edge (negative = outside)
+        z = -R + (R + rb) * math.cos(th) - rb
+        spots.append((th, dist, z))
+    rings_seen = None
+    for k, (th, dist, z) in enumerate(spots):
+        off = shapes.buffer(-dist, join_style="round")
+        if off.is_empty:
+            continue
+        rings_seen = rings_seen or off
+        for ring in _rings(off, cw=not op.get("conventional", False)):
+            b.group(f"step {k + 1}/{len(spots)} ({math.degrees(th):.0f} deg)", "step")
+            ring = _rotate_to(ring, b.pos[:2]) if b.pos else ring
+            _cut_ring(b, ring, z)
+        b.retract()
+    plan.regions["toolpath"] = shapes.buffer(R, join_style="round")
+    plan.notes.append(
+        f"R{R} edge with a {tool.diameter_mm} mm ball: {len(spots)} contour steps of {90 / n:.1f} deg "
+        f"(scallop ~{((R + rb) * math.radians(90 / n)) ** 2 / (8 * rb):.3f} mm); run BEFORE the profile cut"
+    )
+    return plan
+
+
+PLANNERS = {
+    "vcarve": plan_vcarve,
+    "pocket": plan_pocket,
+    "profile": plan_profile,
+    "roundover": plan_roundover,
+}

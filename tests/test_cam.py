@@ -1,0 +1,226 @@
+"""CAM package: layer selection, <text> rendering, planning, post-processing, lint."""
+import json
+import math
+
+import pytest
+
+pytest.importorskip("shapely")
+pytest.importorskip("svgelements")
+
+from rollingmill.cam import post, svgprep  # noqa: E402
+from rollingmill.cam.project import Project  # noqa: E402
+from rollingmill.cutjob import load_nc_blocks  # noqa: E402
+
+SVG = """<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+ width="60mm" height="40mm" viewBox="0 0 60 40">
+ <g id="plate" inkscape:groupmode="layer" inkscape:label="01 plate">
+  <rect id="r" x="5" y="5" width="50" height="30" rx="4" style="fill:none;stroke:#000;stroke-width:0.5"/>
+ </g>
+ <g id="groove" inkscape:groupmode="layer" inkscape:label="02 groove">
+  <path id="p" d="M 15 20 H 45" style="fill:none;stroke:#000;stroke-width:1.5"/>
+  <rect id="fat" x="10" y="8" width="40" height="8" style="fill:#000"/>
+ </g>
+ <g id="off" inkscape:groupmode="layer" inkscape:label="03 off" style="display:none">
+  <circle cx="30" cy="20" r="3"/>
+ </g>
+</svg>"""
+
+
+@pytest.fixture
+def project(tmp_path):
+    (tmp_path / "a.svg").write_text(SVG)
+    prj = {
+        "svg": "a.svg",
+        "output": "nc",
+        "stock": {"width": 60, "height": 40, "thickness": 12},
+        "operations": [
+            {"id": "carve", "type": "vcarve", "layer": "groove", "tool": "vbit_90", "max_depth": 2},
+            {"id": "clear", "type": "pocket", "region": {"from_vcarve": "carve"}, "tool": "end_2mm", "stepdown": 1},
+            {"id": "round", "type": "roundover", "layer": "plate", "tool": "ball_3mm", "radius": 2, "step_deg": 15},
+            {"id": "cut", "type": "profile", "layer": "plate", "side": "outside", "tool": "end_2mm",
+             "depth": "through", "tabs": {"count": 2, "width": 4, "height": 1}},
+        ],
+    }
+    f = tmp_path / "project.json"
+    f.write_text(json.dumps(prj))
+    return f
+
+
+def test_list_layers_and_hidden(tmp_path):
+    f = tmp_path / "a.svg"
+    f.write_text(SVG)
+    layers = {la.id: la for la in svgprep.list_layers(f)}
+    assert set(layers) == {"plate", "groove", "off"}
+    assert layers["off"].hidden and not layers["plate"].hidden
+
+
+def test_layer_not_found_lists_layers(tmp_path):
+    f = tmp_path / "a.svg"
+    f.write_text(SVG)
+    with pytest.raises(svgprep.SvgPrepError, match="groove"):
+        svgprep.prepare_svg(f, layer="nope")
+
+
+def test_text_becomes_paths(tmp_path):
+    f = tmp_path / "t.svg"
+    f.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="20mm" viewBox="0 0 50 20">'
+        '<text id="t" x="5" y="15" style="font-size:10px;font-family:sans-serif">Hi</text></svg>'
+    )
+    out = svgprep.prepare_svg(f)
+    assert "<text" not in out and "<path" in out
+
+
+def test_plan_and_write_nc(project):
+    prj = Project.load(project)
+    plans = prj.plan_all()
+    assert prj.errors == {}
+    assert [p.id for p in plans] == ["carve", "clear", "round", "cut"]
+    carve, clear, round_, cut = plans
+    # 8 mm wide slab needs 4 mm depth with a 90 deg bit -> flagged and clamped to 2 mm
+    assert carve.warnings and "excess" in carve.regions
+    assert min(m.z for m in carve.moves) == pytest.approx(-2.0, abs=1e-6)
+    # pocket clears exactly the excess region, to the vcarve's capped depth
+    assert clear.regions["cleared"].area > 0
+    assert min(m.z for m in clear.moves) == pytest.approx(-2.0)
+    # roundover: the ball tip ends R + ball radius down (beside the wall, in waste stock)
+    assert min(m.z for m in round_.moves) == pytest.approx(-(2.0 + 1.5), abs=1e-6)
+    # through profile cuts past the stock thickness
+    assert min(m.z for m in cut.moves) < -12
+
+    files = prj.write_nc()
+    assert [f.name for f in files] == ["01_carve.nc", "02_clear.nc", "03_round.nc", "04_cut.nc"]
+    for f in files:
+        load_nc_blocks(f.read_bytes())  # raises NCLintError on MDX dialect problems
+
+
+def test_layer_selection_limits_geometry(project):
+    prj = Project.load(project)
+    ctx = prj.context()
+    only_fat = ctx.layer("groove", elements=["fat"])
+    assert only_fat.lines == [] and only_fat.fills.area == pytest.approx(40 * 8, rel=1e-3)
+    no_fat = ctx.layer("groove", exclude=["fat"])
+    assert no_fat.fills.is_empty and len(no_fat.lines) == 1
+
+
+def test_arc_ij_relative_to_start():
+    from rollingmill.cam.ir import Builder, OpPlan
+    from rollingmill.tools import load
+
+    tool = next(iter(load()))
+    plan = OpPlan("a", "pocket", "a", tool, None, {})
+    b = Builder(plan, 5.0, 300.0, 100.0)
+    b.rapid(10, 0, 0)
+    b.arc(0, 10, 0, 0, 0, False)
+    txt = post.emit(plan)
+    assert "G03 X0.0 Y10.0 Z0.0 I-10.0 J0.0" in txt
+    assert math.isclose(plan.stats()["cut_mm"], 10 * math.pi / 2, abs_tol=0.1)
+
+
+def test_bounds_warning(project):
+    d = json.loads(project.read_text())
+    d["stock"].update(width=30, height=20)
+    project.write_text(json.dumps(d))
+    plans = Project.load(project).plan_all()
+    assert any("leaves the stock" in w for p in plans for w in p.warnings)
+
+
+def test_pocket_stays_inside_permitted_area(project):
+    """Arc fitting must not bow a long straight ring edge outside the tool-centre region."""
+    from shapely.geometry import Point
+
+    from rollingmill.cam.serve import _arc_pts
+
+    plans = {p.id: p for p in Project.load(project).plan_all()}
+    pl = plans["clear"]
+    allowed = pl.regions["target"].buffer(-pl.tool.diameter_mm / 2)
+    px = py = None
+    for m in pl.moves:
+        if m.kind == "rapid" or m.z >= 0:
+            px, py = m.x, m.y
+            continue
+        pts = [(x, y) for x, y, _ in _arc_pts(px, py, m, 0.05)] if m.kind == "arc" else [
+            (px + (m.x - px) * k / 20, py + (m.y - py) * k / 20) for k in range(21)]
+        assert max(allowed.distance(Point(p)) for p in pts) < 0.03
+        px, py = m.x, m.y
+
+
+def test_shared_origin_enforced_and_in_headers(project):
+    d = json.loads(project.read_text())
+    prj = Project.load(project)
+    plans = prj.plan_all()
+    for pl in plans:
+        txt = prj.gcode(pl)
+        assert "G54" in txt.splitlines()[:25] and "shared by every operation" in txt
+    su = prj.setup(plans)
+    assert su["workspace"] == "G54" and su["tool_changes"] >= 1 and su["warnings"] == []
+    d["operations"][0]["workspace"] = "G55"
+    project.write_text(json.dumps(d))
+    with pytest.raises(Exception, match="shares one project origin"):
+        Project.load(project)
+
+
+def test_every_tab_is_cut_even_on_long_straight_edges(project):
+    d = json.loads(project.read_text())
+    d["operations"][-1]["tabs"] = {"count": 4, "width": 4, "height": 1}
+    project.write_text(json.dumps(d))
+    cut = {p.id: p for p in Project.load(project).plan_all()}["cut"]
+    floor = -(12 - 1)  # stock thickness 12, tab leaves 1 mm
+    last = [m for m in cut.moves if m.group == max(mm.group for mm in cut.moves)]
+    plateaus, on = 0, False
+    for m in last:
+        up = abs(m.z - floor) < 1e-6
+        plateaus += up and not on
+        on = up
+    assert plateaus == 4
+
+
+def test_rim_toolpath_decimates_dense_ring():
+    """A finely sampled circle (a vertex every ~0.05 mm) must collapse to a few arc/line blocks:
+    streaming thousands of tiny G01s starves the mill's look-ahead and locks it up."""
+    from rollingmill import vcarve as vc
+    from rollingmill.cam import ops
+
+    r, n = 10.0, 1257  # ~0.05 mm chords
+    ring = [(50 + r * math.cos(2 * math.pi * k / n), 50 + r * math.sin(2 * math.pi * k / n)) for k in range(n)]
+    ring.append(ring[0])
+    tp = ops._rim_toolpath(vc, ring, 2.5)
+    assert len(tp.pts) < 200  # was 1257
+    assert all(p[2] == 2.5 for p in tp.pts)
+    assert tp.pts[0][:2] == pytest.approx(ring[0]) and tp.pts[-1][:2] == pytest.approx(ring[-1])
+
+
+def test_pocket_can_clear_several_vcarves_in_one_pass(project):
+    d = json.loads(project.read_text())
+    d["operations"][1]["region"] = {"from_vcarve": ["carve", "carve"]}
+    project.write_text(json.dumps(d))
+    prj = Project.load(project)
+    plans = {p.id: p for p in prj.plan_all()}
+    assert prj.errors == {}
+    assert plans["clear"].regions["target"].area == pytest.approx(plans["carve"].regions["excess"].area, rel=1e-6)
+
+
+JOIN_SVG = """<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+ width="80mm" height="40mm" viewBox="0 0 80 40">
+ <g id="bord" inkscape:groupmode="layer"><path id="b" d="M 5 30 H 75" style="fill:none;stroke:#000;stroke-width:4"/></g>
+ <g id="stem" inkscape:groupmode="layer"><rect id="s" x="40" y="8" width="3" height="20" style="fill:#000"/></g>
+</svg>"""
+
+
+def test_join_to_starts_flourish_on_the_border_groove(tmp_path):
+    (tmp_path / "j.svg").write_text(JOIN_SVG)
+    ops = [{"id": "stem", "type": "vcarve", "layer": "stem", "tool": "vbit_90", "max_depth": 3}]
+    centre_y = 40 - 30  # machine Y of the border centreline
+
+    def deepest_on_centreline(join):
+        op = dict(ops[0], **({"join_to": "bord"} if join else {}))
+        f = tmp_path / "p.json"
+        f.write_text(json.dumps({"svg": "j.svg", "stock": {"width": 80, "height": 40, "thickness": 10}, "operations": [op]}))
+        plan = Project.load(f).plan_all()[0]
+        return min((m.z for m in plan.moves if abs(m.y - centre_y) < 1e-3 and m.kind != "rapid"), default=0.0), plan
+
+    z_no, _ = deepest_on_centreline(False)
+    z_yes, plan = deepest_on_centreline(True)
+    assert z_no == 0.0  # without the join the stem ends at the border edge and never reaches the centreline
+    assert z_yes == pytest.approx(-2.0)  # border groove depth: half of the 4 mm stroke at 45 deg
+    assert any("joined" in n for n in plan.notes)
