@@ -56,14 +56,15 @@ The interactive TUI exposes the following keybindings:
 | <kbd>f</kbd> | cycle jog speed: vslow / slow / medium / fast |
 | <kbd>1</kbd>…<kbd>5</kbd> | step size: XYZ 0.01 / 0.1 / 1.0 / 10.0 / 50.0 mm — A 0.01 / 0.1 / 1.0 / 10.0 / 90.0° |
 
-**Spindle**
+**Speeds & Feeds**
 
 | Key | Action |
 |-----|--------|
 | <kbd>s</kbd> | spindle on / off |
 | <kbd>d</kbd> | A-axis rotary drilling on / off |
 | <kbd>&lt;</kbd> / <kbd>&gt;</kbd> | spindle target RPM −500 / +500 |
-| <kbd>-</kbd> / <kbd>+</kbd> | spindle & feed override % −10 / +10 |
+| <kbd>o</kbd> | choose what <kbd>-</kbd> / <kbd>+</kbd> adjust: spindle, feed or both |
+| <kbd>-</kbd> / <kbd>+</kbd> | selected override % −10 / +10 |
 
 **Dialogs**
 
@@ -89,7 +90,6 @@ Gotchas/Notes using the mill
 
 * If your NC-code 'crashes' the Z position above absolute machine zero (i.e. at the top of the machine), then the machine's interpreter starts running all future G codes as rapid moves flattened against Z=0 (all feeds become rapid moves, descending is inhibited) until the end of the program. This is quite terrifying should it happen, but is a machine feature.
 * If you send NC-code (i.e. G-code) in RML-1 mode, it will hang. Recovery for now is a power-cycle.
-* Single-stepping nc-code _partially works_, but the MDX complains about being starved of NC code and lights the View-LED when you reach a cutting operation.
 * The progress display during a cutting job is that of filling the machine buffer, rather than the actual block being executed, which usually runs a few blocks behind. It's a shame there are not two counters so that this could be made 100% accurate.
 * There might be an issue with storing A-axis values in workspace offsets and recalling them, as sometimes I get an extra +360° rotation on recall.
 * The geometry of the mill means that without tooling, it is fairly difficult (but not impossible) to crash. The rotary axis makes this much easier as the firmware allow the collet to hit the vice area.
