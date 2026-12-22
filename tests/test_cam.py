@@ -224,3 +224,59 @@ def test_join_to_starts_flourish_on_the_border_groove(tmp_path):
     assert z_no == 0.0  # without the join the stem ends at the border edge and never reaches the centreline
     assert z_yes == pytest.approx(-2.0)  # border groove depth: half of the 4 mm stroke at 45 deg
     assert any("joined" in n for n in plan.notes)
+
+
+def _facing_project(tmp_path, **op):
+    (tmp_path / "a.svg").write_text(SVG)
+    face = {"id": "face", "type": "facing", "tool": "end_3mm", "depth": 1.0, "stepdown": 0.5, **op}
+    prj = {"svg": "a.svg", "output": "nc", "stock": {"width": 60, "height": 40, "thickness": 12},
+           "tools": [{"id": "end_3mm", "name": "3mm end mill", "type": "end_mill", "diameter_mm": 3.0,
+                      "length_mm": 38.0, "flute_length_mm": 12.0, "shank_diameter_mm": 3.175, "flutes": 2,
+                      "feed_mm_min": 400.0, "plunge_feed_mm_min": 100.0, "spindle_rpm": 12000, "max_doc_mm": 1.5}],
+           "operations": [face]}
+    f = tmp_path / "project.json"
+    f.write_text(json.dumps(prj))
+    return Project.load(f)
+
+
+def test_facing_stays_at_or_above_z0_and_ends_on_z0(tmp_path):
+    p = _facing_project(tmp_path, region={"rect": [0, 0, 60, 40]})
+    (pl,) = p.plan_all()
+    assert not p.errors
+    zs = [m.z for m in pl.moves if m.kind != "rapid"]
+    assert min(zs) == -1.0 and max(zs) == 0.0
+    assert pl.params["levels"] == [-0.5, -1.0]
+    assert pl.regions["target"].area == pytest.approx(2400)
+    assert pl.z_safe >= 2.0
+
+
+def test_facing_rejects_bad_trim_and_tool(tmp_path):
+    for bad in ({"depth": 0}, {"depth": -1}, {"tool": "vbit_90"}):
+        p = _facing_project(tmp_path, **bad)
+        p.plan_all()
+        assert "face" in p.errors, bad
+
+
+def test_facing_nc_lints_and_never_cuts_below_z0(tmp_path):
+    p = _facing_project(tmp_path, depth=0.8, layer="plate")
+    (f,) = p.write_nc()
+    text = f.read_text()
+    load_nc_blocks(f.read_bytes())
+    zs = [float(t[1:]) for ln in text.splitlines() if not ln.startswith("(") for t in ln.split() if t.startswith("Z")]
+    assert min(zs) == -0.8 and max(zs) > 0
+
+
+def test_facing_overhang_zero_puts_the_cutter_edge_flush_with_the_stock_edge(tmp_path):
+    r = 1.5  # 3 mm cutter
+    for overhang, inset in ((None, 0.0), (0, r)):  # default: centre on the edge; 0: centre one radius inside
+        extra = {} if overhang is None else {"overhang": overhang}
+        p = _facing_project(tmp_path, **extra)  # no layer/region -> the whole 60 x 40 stock
+        (pl,) = p.plan_all()
+        xs = [m.x for m in pl.moves if m.kind != "rapid"]
+        ys = [m.y for m in pl.moves if m.kind != "rapid"]
+        assert min(xs) == pytest.approx(inset, abs=0.01) and max(xs) == pytest.approx(60 - inset, abs=0.01)
+        assert min(ys) == pytest.approx(inset, abs=0.01) and max(ys) == pytest.approx(40 - inset, abs=0.01)
+        assert pl.regions["target"].area == pytest.approx(60 * 40)  # the faced area is the stock either way
+    p = _facing_project(tmp_path, overhang=-1)
+    p.plan_all()
+    assert "face" in p.errors

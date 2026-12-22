@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, Polygon, box
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
@@ -14,7 +14,7 @@ from rollingmill.cam.ir import Builder, OpPlan
 from rollingmill.cam.layers import LayerGeom, load_layer, svg_size_mm
 from rollingmill.tools import Tool
 
-OP_TYPES = ("vcarve", "pocket", "profile", "roundover")
+OP_TYPES = ("facing", "vcarve", "pocket", "profile", "roundover")
 
 
 @dataclass
@@ -586,6 +586,149 @@ def plan_profile(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
     return plan
 
 
+# --- Facing --------------------------------------------------------------------------------------
+
+
+def plan_facing(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
+    """Skim a bowed top surface flat: Z0 is set on the highest spot, and this cuts from Z0 down to ``-depth``.
+
+    Ported from ``rollingmill.pocket``: a rounded-rectangle spiral that grows out from the middle of the
+    region, entered at each level by a helical ramp, climb-milled, ending with a sharp-cornered perimeter
+    pass. Afterwards Z0 is re-touched-off on the faced surface, so the later operations are unaffected. ``depth``
+    (alias ``trim``) is how much to remove below the highest spot, which you find by probing.
+    """
+    from rollingmill.pocket import _radii
+
+    tool = ctx.tool(op)
+    if tool.type not in ("end_mill", "bull_nose"):
+        raise ValueError(f"{op['id']}: facing needs a flat end mill, got {tool.type}")
+    if "depth" not in op and "trim" not in op:
+        raise ValueError(f"{op['id']}: facing needs 'depth': mm to remove below the highest spot (Z0)")
+    trim = float(op.get("depth", op.get("trim")))
+    if trim <= 0:
+        raise ValueError(f"{op['id']}: depth must be positive (got {trim})")
+    plan, b = _new_plan(op, ctx, tool, op.get("label") or f"Face {trim:g} mm off the highest spot")
+
+    # region to face (machine mm): explicit rect, bounding box of a layer, or the whole stock
+    region = op.get("region") or {}
+    if "rect" in region:
+        x0, y0, x1, y1 = (float(v) for v in region["rect"])
+    elif op.get("layer"):
+        bx = ctx.layer(op["layer"], op.get("elements"), op.get("exclude")).shapes
+        if bx.is_empty:
+            raise ValueError(f"{op['id']}: layer {op['layer']!r} has no shapes to face")
+        x0, y0, x1, y1 = bx.bounds
+    else:
+        x0, y0, x1, y1 = 0.0, 0.0, ctx.stock_w, ctx.stock_h
+    grow = float(op.get("margin", 0.0)) - float(op.get("inset", 0.0))  # margin grows it, inset shrinks it
+    x0, y0, x1, y1 = x0 - grow, y0 - grow, x1 + grow, y1 + grow
+    if x1 - x0 <= 0 or y1 - y0 <= 0:
+        raise ValueError(f"{op['id']}: the region to face is empty")
+    dia = tool.diameter_mm
+    plan.regions["target"] = box(x0, y0, x1, y1)  # the area to face
+    # how far the cutter body reaches past the area's edge: default one radius (centre on the edge); 0 puts the
+    # cutter's edge flush with the area's edge, so nothing outside it is touched
+    overhang = float(op.get("overhang", dia / 2))
+    if not 0 <= overhang <= dia:
+        raise ValueError(f"{op['id']}: overhang must be between 0 and the tool diameter ({dia:g} mm)")
+    d = overhang - dia / 2  # cutter-centre rectangle = the area moved by d (inward when d < 0)
+    x0, y0, x1, y1 = x0 - d, y0 - d, x1 + d, y1 + d
+    wc, hc = x1 - x0, y1 - y0
+    if wc <= 0 or hc <= 0:
+        raise ValueError(f"{op['id']}: the region to face is smaller than the tool")
+    plan.regions["cleared"] = box(x0, y0, x1, y1).buffer(dia / 2, join_style="mitre")  # swept by the body
+
+    stepover = float(op.get("stepover", 0.5))
+    if not 0.0 < stepover <= 1.0:
+        raise ValueError(f"{op['id']}: stepover must be in (0, 1]")
+    stepdown = float(op.get("stepdown", min(tool.max_doc_mm or 0.5, 0.5)))
+    n = max(1, math.ceil(trim / stepdown - 1e-9))
+    inc = trim / n
+    levels = [-inc * i for i in range(1, n + 1)]
+    levels[-1] = -trim  # the last pass is exactly -depth
+
+    pitch = stepover * dia
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    swap = hc > wc
+    big_a, big_b = max(wc, hc) / 2.0, min(wc, hc) / 2.0  # half-sizes of the centre rectangle, A >= B
+    mirror = not op.get("conventional", False)
+    ccw = (int(mirror) + int(swap)) % 2 == 0
+    corner_cap = dia
+    rhos = _radii(big_b, pitch)
+
+    def world(u: float, v: float) -> tuple[float, float]:
+        if mirror:
+            v = -v
+        return (cx + v, cy + u) if swap else (cx + u, cy + v)
+
+    cur = [0.0, 0.0]
+
+    def line_to(u: float, v: float, z: float) -> None:
+        b.line(*world(u, v), z)
+
+    def arc_to(u0, v0, u1, v1, uc, vc, z) -> None:
+        x1_, y1_ = world(u1, v1)
+        xc, yc = world(uc, vc)
+        b.arc(x1_, y1_, z, xc, yc, not ccw)
+
+    def rounded_loop(rho: float, z: float) -> None:  # one turn of the spiral (see pocket.emit_gcode)
+        a, bb = (big_a - big_b) + rho, rho
+        c = min(rho, corner_cap)
+        s_, t_ = a - c, bb - c
+        corners = [
+            ((s_, -bb), (a, -t_), (s_, -t_)),
+            ((a, t_), (s_, bb), (s_, t_)),
+            ((-s_, bb), (-a, t_), (-s_, t_)),
+            ((-a, -t_), (-s_, -bb), (-s_, -t_)),
+        ]
+        for (u0, v0), (u1, v1), (uc, vc) in corners:
+            if math.hypot(u0 - cur[0], v0 - cur[1]) > 1e-6:
+                line_to(u0, v0, z)
+            if c > 1e-6:
+                arc_to(u0, v0, u1, v1, uc, vc, z)
+            else:
+                line_to(u1, v1, z)
+            cur[0], cur[1] = u1, v1
+        if abs(cur[0]) > 1e-6 or abs(cur[1] + bb) > 1e-6:
+            line_to(0.0, -bb, z)
+        cur[0], cur[1] = 0.0, -bb
+
+    r_h = rhos[0]
+    z_prev = 0.0  # Z0 = highest spot, so the first level starts in air / at the surface
+    for i, z in enumerate(levels, 1):
+        b.group(f"level {i}/{n} (Z{z:.2f})", "pass")
+        sx, sy = world(0.0, -r_h)
+        b.move_to_xy(sx, sy)
+        b.rapid(sx, sy, z_prev + 0.5)
+        b.plunge_to(z_prev)  # down to the previous floor (the surface at the highest spot on the first level)
+        # helical entry: two half turns round the centre, descending z_prev -> z
+        arc_to(0.0, -r_h, 0.0, r_h, 0.0, 0.0, (z_prev + z) / 2.0)
+        arc_to(0.0, r_h, 0.0, -r_h, 0.0, 0.0, z)
+        z_prev = z
+        cur[0], cur[1] = 0.0, -r_h
+        for rho in rhos:
+            rounded_loop(rho, z)
+        for u, v in [(big_a, -big_b), (big_a, big_b), (-big_a, big_b), (-big_a, -big_b), (0.0, -big_b)]:
+            line_to(u, v, z)  # sharp perimeter pass squares up the corners
+        b.retract()
+
+    plan.params["levels"] = [round(v, 4) for v in levels]
+    plan.notes.append(
+        f"{n} level(s) from Z0 to Z-{trim:g} ({inc:.2f} mm each), stepover {pitch:.2f} mm, "
+        f"region {x1 - x0:.0f} x {y1 - y0:.0f} mm; the cutter body reaches {overhang:g} mm past the region edge"
+    )
+    plan.notes.append(
+        "Set Z0 on the HIGHEST spot before this op; afterwards re-touch Z0 on the faced surface "
+        "before the next op (this op is the only one that works from the unfaced Z0)"
+    )
+    t = plan.stats()["est_minutes"]
+    if t > 60:
+        plan.warnings.append(f"facing takes about {t:.0f} min with a {dia:g} mm cutter; use a larger tool or a smaller region")
+    if trim > tool.flute_length_mm:
+        plan.warnings.append(f"depth {trim:g} mm exceeds the tool's flute length ({tool.flute_length_mm:g} mm)")
+    return plan
+
+
 # --- Roundover -------------------------------------------------------------------------
 
 
@@ -631,6 +774,7 @@ def plan_roundover(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
 
 
 PLANNERS = {
+    "facing": plan_facing,
     "vcarve": plan_vcarve,
     "pocket": plan_pocket,
     "profile": plan_profile,

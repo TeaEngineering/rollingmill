@@ -1,4 +1,4 @@
-"""Serve a read-only web UI for a CAM project.
+"""Serve the web UI for a CAM project: view the plan, and edit the project file from the page.
 
     python -m rollingmill.cam.serve project.json [--port 8765] [--no-open]
 
@@ -11,16 +11,18 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import re
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from shapely.geometry import LineString
 
 from rollingmill import tools as _tools
-from rollingmill.cam import svgprep
+from rollingmill.cam import schema, svgprep
 from rollingmill.cam.ir import OpPlan
 from rollingmill.cam.ops import _polys
 from rollingmill.cam.project import Project, ProjectError
@@ -100,14 +102,16 @@ def plan_viz(plan: OpPlan, with_paths: bool = True) -> dict:
 class State:
     """Plans for the project, recomputed when any input file changes."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, root: Path | None = None):
         self.path = path
+        self.root = (root or path.parent).resolve()  # the UI may only create / open / upload files below this
         self.lock = threading.Lock()
         self._sig = None
         self.project: Project | None = None
         self.plans: list[OpPlan] = []
         self.error: str | None = None
         self._layer_cache: dict = {}
+        self.bind_host = "127.0.0.1"
 
     def _signature(self):
         sig = []
@@ -139,6 +143,54 @@ class State:
                 self.error, self.plans = str(e), []
             return True
 
+    def switch(self, path: Path) -> None:
+        with self.lock:
+            self.path, self._sig, self.project, self.plans, self.error = path, None, None, [], None
+            self._layer_cache.clear()
+
+    def inside(self, rel: str | Path) -> Path:
+        """Resolve ``rel`` (relative to the root) and refuse anything that escapes it."""
+        p = (self.root / rel).resolve()
+        if p != self.root and self.root not in p.parents:
+            raise ValueError(f"{rel} is outside {self.root}")
+        return p
+
+    def files(self) -> dict:
+        skip = {".venv", "venv", "node_modules", "__pycache__", ".git", "nc"}
+        svgs, projects = [], []
+        for dirpath, dirs, names in os.walk(self.root):
+            dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith("."))
+            depth = len(Path(dirpath).relative_to(self.root).parts)
+            if depth > 3:
+                dirs[:] = []
+            for n in sorted(names):
+                f = Path(dirpath) / n
+                rel = str(f.relative_to(self.root))
+                if n.lower().endswith(".svg"):
+                    svgs.append(rel)
+                elif n.lower().endswith(".json"):
+                    try:
+                        d = json.loads(f.read_text())
+                        if isinstance(d, dict) and "svg" in d and "operations" in d:
+                            projects.append(rel)
+                    except (OSError, ValueError, TypeError):
+                        pass
+        cur = str(self.path.relative_to(self.root)) if self.root in self.path.parents else str(self.path)
+        return {"root": str(self.root), "svgs": svgs, "projects": projects, "current": cur}
+
+    def save_config(self, data: dict) -> None:
+        """Validate and atomically write the whole project file; refuses (writes nothing) if it is unusable."""
+        if not isinstance(data, dict) or not isinstance(data.get("operations", []), list):
+            raise ProjectError("project must be an object with an 'operations' list")
+        for o in data.get("operations", []):
+            if not isinstance(o, dict):
+                raise ProjectError("every operation must be an object")
+        Project(self.path, data).validate()
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, self.path)
+        self._sig = None  # force a re-plan on the next read
+
     def layer_svg(self, layer: str) -> str:
         if layer not in self._layer_cache:
             self._layer_cache[layer] = svgprep.prepare_svg(self.project.svg_path, layer=layer)
@@ -151,16 +203,18 @@ class State:
         from rollingmill.cam.layers import svg_size_mm
 
         w, h = svg_size_mm(p.svg_path)
-        used = {pl.tool.id for pl in self.plans}
+        used = {o.get("tool") for o in p.data.get("operations", [])}  # from the config, so ops that fail to plan still count
         lib = p.tool_library()
+        base_ids = {t.id for t in _tools.load()}  # tools that exist without this project's own definitions
         return {
             "name": p.data.get("name", p.path.stem),
+            "file": p.path.name,
             "error": self.error,
             "sig": list(self._sig),
             "stock": p.stock,
             "svg": {"w": w, "h": h, "path": str(p.svg_path)},
             "layers": [{"id": ly.id, "label": ly.label, "hidden": ly.hidden} for ly in svgprep.list_layers(p.svg_path)],
-            "tools": [dict(t.to_dict(), used=t.id in used) for t in lib.values()],
+            "tools": [dict(t.to_dict(), used=t.id in used, in_library=t.id in base_ids) for t in lib.values()],
             "errors": p.errors,
             "setup": p.setup(self.plans),
             "operations": [
@@ -193,6 +247,91 @@ def make_handler(state: State):
             except (BrokenPipeError, ConnectionResetError):
                 pass  # client went away mid-response
 
+        def _guard(self) -> bool:
+            """Writes need a same-origin page: a plain webpage elsewhere cannot send our custom header (CORS
+            preflight fails), and a rebinding attack arrives with a foreign Host."""
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+            if host not in ("127.0.0.1", "localhost", "::1") and host != state.bind_host:
+                self._json({"error": "bad Host header"}, 403)
+                return False
+            if self.headers.get("X-Rollingmill") != "1":
+                self._json({"error": "missing X-Rollingmill header"}, 403)
+                return False
+            return True
+
+        def _body(self, limit=64 << 20) -> bytes:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > limit:
+                raise ValueError("request too large")
+            return self.rfile.read(n)
+
+        def do_PUT(self):
+            self.do_POST()
+
+        def do_POST(self):
+            url = urlparse(self.path)
+            route = unquote(url.path)
+            try:
+                if not route.startswith("/api/"):
+                    return self._json({"error": "not found"}, 404)
+                if not self._guard():
+                    return None
+                return self.write_api(route[5:], url.query)
+            except (ProjectError, ValueError, KeyError, TypeError) as e:
+                self._json({"error": f"{type(e).__name__}: {e}"}, 400)
+            except Exception as e:
+                self._json({"error": f"{type(e).__name__}: {e}"}, 500)
+
+        def write_api(self, route: str, query: str):
+            if route == "config":
+                state.save_config(json.loads(self._body() or b"{}"))
+                state.refresh()
+                return self._json({"ok": True})
+            if route == "new":
+                req = json.loads(self._body())
+                name = str(req.get("name") or "Untitled").strip()
+                slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(req.get("file") or name)).strip("-.") or "project"
+                if not slug.endswith(".json"):
+                    slug += ".json"
+                target = state.inside(slug)
+                if target.exists():
+                    return self._json({"error": f"{slug} already exists; open it or choose another file name"}, 409)
+                svg = state.inside(req["svg"])
+                if not svg.is_file():
+                    raise ValueError(f"svg not found: {req['svg']}")
+                rel = os.path.relpath(svg, target.parent)
+                target.write_text(json.dumps(schema.new_project(name, rel), indent=2) + "\n")
+                state.switch(target)
+                state.refresh()
+                return self._json({"ok": True, "file": slug})
+            if route == "open":
+                target = state.inside(json.loads(self._body())["path"])
+                Project.load(target)
+                state.switch(target)
+                state.refresh()
+                return self._json({"ok": True})
+            if route == "upload":
+                name = re.sub(r"[^A-Za-z0-9._-]+", "-", parse_qs(query).get("name", ["upload.svg"])[0]).strip("-.")
+                if not name.lower().endswith(".svg"):
+                    raise ValueError("only .svg files can be uploaded")
+                data = self._body(32 << 20)
+                if b"<svg" not in data[:4096]:
+                    raise ValueError("that does not look like an SVG file")
+                dest = state.inside(Path("svg") / name)
+                if dest.exists():
+                    return self._json({"error": f"svg/{name} already exists; rename the file or pick it from the list"}, 409)
+                dest.parent.mkdir(exist_ok=True)
+                dest.write_bytes(data)
+                return self._json({"ok": True, "path": str(dest.relative_to(state.root))})
+            if route == "build":
+                state.refresh()
+                if state.project is None:
+                    raise ProjectError(state.error or "no project loaded")
+                files = state.project.write_nc(plans=state.plans)
+                return self._json({"ok": True, "dir": str(state.project.output_dir), "files": [f.name for f in files],
+                                   "errors": state.project.errors})
+            return self._json({"error": "unknown api route"}, 404)
+
         def do_GET(self):
             path = unquote(urlparse(self.path).path)
             try:
@@ -212,6 +351,12 @@ def make_handler(state: State):
                 return self._json({"sig": list(state._sig or ())})
             if route == "project":
                 return self._json(state.overview())
+            if route == "config":
+                return self._json({"config": state.project.data if state.project else None, "error": state.error})
+            if route == "schema":
+                return self._json(schema.schema())
+            if route == "files":
+                return self._json(state.files())
             if route.startswith("layer/"):
                 return self._send(state.layer_svg(route[6:].removesuffix(".svg")).encode(), MIME[".svg"])
             if route.startswith("plan/"):
@@ -237,8 +382,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--no-open", action="store_true", help="do not open a browser")
+    ap.add_argument("--root", type=Path, default=None, help="folder the UI may create/open projects and SVGs in (default: the project's folder)")
     args = ap.parse_args(argv)
-    state = State(args.project.resolve())
+    state = State(args.project.resolve(), args.root)
+    state.bind_host = args.host
     state.refresh()
     if state.error:
         print(f"warning: {state.error}")

@@ -416,9 +416,23 @@ python -m rollingmill.cam.serve project.json        # web UI on http://127.0.0.1
 
 Operation types: `vcarve` (medial carve of a layer, strokes at constant depth), `pocket` (flat clear of a layer, or
 of a V-carve's over-width area via `"region": {"from_vcarve": "<id>"}`), `profile` (inside/outside/on, `"depth": "through"`,
-optional `tabs`), `roundover` (ball nose, `radius`). Each takes `layer` (id or Inkscape label) and optionally
+optional `tabs`), `roundover` (ball nose, `radius`), `facing` (skim a bowed top flat, see below). Each takes `layer` (id or Inkscape label) and optionally
 `elements` / `exclude` (SVG element ids). `<text>` is rendered to outlines automatically, so the SVG stays editable.
 Tools come from `~/.rollingmill/tools.json` plus an inline `tools` list in the project.
+
+**Editing in the web UI.** `python -m rollingmill.cam.serve project.json` serves the plan *and* an editor: every
+project, stock, tool and operation value can be changed in the page (Edit, or ✎ on an operation), operations can be
+added, duplicated, reordered and deleted, and **New project…** builds a project from an SVG (pick one under the
+project folder, or upload it) with no hand-written JSON. Edits are validated and written to the project file (the
+file stays the source of truth: edit it by hand and the page follows). **Write NC** writes the `.nc` files. The UI can
+only create, open and upload files below `--root` (default: the project's folder), and write requests must come from
+the page itself (custom header + local Host check).
+
+`facing` ports `rollingmill.pocket`'s spiral (helical entry per level, climb milled, sharp perimeter pass) to the IR.
+Touch Z0 off on the highest spot; `"depth": 1.0` is how much to remove below it, cut from Z0 down to `-depth`. Then
+re-touch Z0 on the faced surface before the next op. The area is `region.rect` `[x0,y0,x1,y1]` (machine mm), else the
+bounds of `layer`, else the whole stock; `margin` / `inset` grow or shrink it; `overhang` is how far the cutter body reaches past the area edge (default one tool radius = centre on the edge; `0` = cutter edge flush, e.g. facing exactly to the stock edge); `stepdown` (default 0.5), `stepover`
+(fraction of tool, 0.5).
 
 V-carves cap their depth at the tool's flute length / `max_depth`. Where a shape is wider than the bit can cut, the
 op warns and by default (`"overwidth": "flat"`) follows the contour of the unreachable core at the capped depth, so the groove walls still reach the outline and the core is left as a raised midrib (`"clamp"` just flattens the groove floor along the midline), and exposes the
