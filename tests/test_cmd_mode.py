@@ -1,5 +1,6 @@
 """The command mode dialog ('n'), the header label and the cached-mode probe warning."""
 import logging
+from types import SimpleNamespace
 
 import pytest
 import usb.core
@@ -94,7 +95,7 @@ def test_n_opens_with_the_machine_values_and_the_cursor_on_the_current_command_s
 
 def test_n_is_refused_while_a_job_is_loaded(caplog):
     tui, link = _tui()
-    tui._cut_job = object()
+    tui._cut_job = SimpleNamespace(in_progress=False)   # loaded, not streaming
     with caplog.at_level(logging.WARNING):
         tui._handle_key(ord('n'))
     assert not tui._cmd_open
@@ -208,3 +209,35 @@ def test_other_keys_do_not_leak_through_the_open_dialog():
     for key in (ord('s'), ord('m'), ord('t'), ord('c'), ord('b'), ord('z')):
         tui._handle_key(key)
     assert tui._cmd_open and link.sent == []
+
+
+# ── keys blocked while an NC job streams ─────────────────────────────────────
+
+def test_motion_and_origin_keys_are_ignored_while_a_job_streams(caplog):
+    tui, _ = _tui()
+    tui._cut_job = SimpleNamespace(in_progress=True, can_run=False, can_restart=False,
+                                   can_step=False, can_pause=False)
+    calls = []
+    tui._m.move_to_machine_pos = lambda *a: calls.append('move')
+    tui._m.partial_update_wcs_origin = lambda *a: calls.append('partial') or True
+    tui._m.write_wcs_origin = lambda *a: calls.append('write')
+    tui._wcs_open_dialog = lambda: calls.append('wcs-open')
+    with caplog.at_level(logging.WARNING):
+        tui._handle_key(ord('m'))
+        tui._handle_key(ord('s'))
+    assert not tui._move_open and calls == []
+    # the coordinate dialog still opens, but its move/origin edits are refused
+    tui._wcs_open, tui._wcs_sel, tui._wcs_data = True, 2, [(0, 0, 0, 0)] * 11
+    for key in (ord('m'), ord('x'), ord('0')):
+        tui._wcs_handle_key(key)
+    assert calls == []
+
+
+def test_the_move_and_origin_edits_work_when_no_job_is_streaming():
+    tui, _ = _tui()
+    tui._cut_job = None
+    calls = []
+    tui._m.move_to_machine_pos = lambda *a: calls.append('move')
+    tui._wcs_open, tui._wcs_sel, tui._wcs_data = True, 2, [(0, 0, 0, 0)] * 11
+    tui._wcs_handle_key(ord('m'))
+    assert calls == ['move']
