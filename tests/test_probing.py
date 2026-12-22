@@ -206,3 +206,37 @@ def test_cancel_keeps_controls_locked_while_moving():
     assert probe.active
     probe.update(_decode_state(IDLE))
     assert not probe.active and "unverified" in probe.message
+
+
+def _tui_with_job(state):
+    from rollingmill.cutjob import CutJob
+    from rollingmill.tui import TUI, _LogBuffer
+
+    m = MDX40A(MdxMockUSB())
+    m.set_active_wcs(1)
+    tui = TUI(m, _LogBuffer())
+    tui._cut_job = CutJob.from_bytes(m, b"G00 X0.0\rG00 Y0.0\r", "t.nc")
+    tui._cut_job._state = state
+    return tui
+
+
+@pytest.mark.parametrize("state", ["idle", "done", "error"])
+def test_probe_dialog_opens_with_a_job_loaded_but_not_running(state):
+    tui = _tui_with_job(state)
+    tui._handle_key(ord("b"))
+    assert tui._probe_confirm
+
+
+@pytest.mark.parametrize("state", ["step", "run"])
+def test_probe_dialog_blocked_while_job_is_stepping_or_running(state):
+    tui = _tui_with_job(state)
+    tui._handle_key(ord("b"))
+    assert not tui._probe_confirm
+
+
+def test_job_cannot_be_started_while_probe_dialog_is_open():
+    tui = _tui_with_job("idle")
+    tui._handle_key(ord("b"))
+    assert tui._probe_confirm
+    tui._handle_key(ord("r"))             # swallowed by the dialog
+    assert tui._cut_job.state == "idle"

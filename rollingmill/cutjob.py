@@ -366,6 +366,13 @@ class CutJob:
         return self._state in (self.IDLE, self.STEP) and not self._in_flight
 
     @property
+    def in_progress(self) -> bool:
+        """True while the job has started streaming and not finished (STEP or RUN): an NC bracket is
+        open on the machine. A job that is loaded but not started (IDLE) or already finished
+        (DONE/ERROR) is not in progress, so setup actions such as the Z0 probe are fine."""
+        return self._state in (self.STEP, self.RUN)
+
+    @property
     def can_pause(self) -> bool:
         """True iff calling pause() would stop a running job."""
         return self._state == self.RUN
