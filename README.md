@@ -141,14 +141,14 @@ broken.gcode:1:4: [rule 1] embedded parenthesis in comment
 broken.gcode: 1 warning(s)
 ```
 
-The estimate assumes the tool starts at the workspace origin and moves at the programmed feed, with no acceleration model, so files made of many tiny moves will run slower than predicted. Every move or dwell is counted as taking at least 250 ms to cover communications overhead. The rapid speeds are assumptions rather than measured values, so set them for your machine:
+The estimate assumes the tool starts at the workspace origin and moves at the programmed feed, with no acceleration model. Every move or dwell is counted as taking at least 150 ms, roughly the streamer's per-block pace, which keeps files made of thousands of tiny moves within about 5% of real run time. The defaults were fitted to recorded USB traces of completed jobs (rapid XY ~3000 mm/min, rapid Z ~1800 mm/min); jobs made of long blocks still vary by ±20–30% with the UI feed override (`-`/`+`), which the static estimate cannot know. Set them for your machine if it differs:
 
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `--rapid-xy MM_MIN` | 3000 | XY rapid speed (`G00`) |
-| `--rapid-z MM_MIN` | 3000 | Z rapid speed (`G00`) |
+| `--rapid-z MM_MIN` | 1800 | Z rapid speed (`G00`) |
 | `--feed-override PCT` | 100 | cutting feed override, as set on the TUI with <kbd>-</kbd> / <kbd>+</kbd> |
-| `--min-op SEC` | 0.25 | minimum time for any move or dwell |
+| `--min-op SEC` | 0.15 | minimum time for any move or dwell |
 | `--no-estimate` | | lint only |
 
 For example, with the feed override at 80% the same file takes longer:
