@@ -1,4 +1,4 @@
-"""Tests for rollingmill.maze — erbsland-maze-backed g-code emit."""
+"""Tests for rollingmill.ops.maze — erbsland-maze-backed g-code emit."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("erbsland_maze")
 pytest.importorskip("cairo")
 
-from rollingmill import maze  # noqa: E402
+from rollingmill.ops import maze  # noqa: E402
 
 
 def _xs(s: str) -> list[float]:

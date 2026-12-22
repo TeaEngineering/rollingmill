@@ -79,7 +79,7 @@ def _rotate_to(ring: list[tuple[float, float]], at: tuple[float, float]) -> list
 
 def _emit_polyline(b: Builder, pts, z_of, arc_tol: float = 0.02, line_tol: float = 0.01, arcs: bool = True) -> None:
     """Cut a polyline (first point == current position) at constant ``z`` using arc fitting."""
-    from rollingmill.vcarve import _fit_arcs
+    from rollingmill.ops.vcarve import _fit_arcs
 
     if arcs:
         # The arc fitter only tests polyline *vertices*; long straight edges with few vertices can be
@@ -152,7 +152,7 @@ def _step(op: dict, tool: Tool, default: float) -> float:
 
 
 def plan_vcarve(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
-    from rollingmill import vcarve as vc
+    from rollingmill.ops import vcarve as vc
 
     tool = ctx.tool(op)
     if tool.type not in ("v_bit", "engraver"):
@@ -592,12 +592,12 @@ def plan_profile(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
 def plan_facing(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
     """Skim a bowed top surface flat: Z0 is set on the highest spot, and this cuts from Z0 down to ``-depth``.
 
-    Ported from ``rollingmill.pocket``: a rounded-rectangle spiral that grows out from the middle of the
+    Ported from ``rollingmill.ops.pocket``: a rounded-rectangle spiral that grows out from the middle of the
     region, entered at each level by a helical ramp, climb-milled, ending with a sharp-cornered perimeter
     pass. Afterwards Z0 is re-touched-off on the faced surface, so the later operations are unaffected. ``depth``
     (alias ``trim``) is how much to remove below the highest spot, which you find by probing.
     """
-    from rollingmill.pocket import _radii
+    from rollingmill.ops.pocket import _radii
 
     tool = ctx.tool(op)
     if tool.type not in ("end_mill", "bull_nose"):

@@ -1,4 +1,4 @@
-"""Tests for rollingmill.totem -- stacked rotary-axis spindle g-code emit."""
+"""Tests for rollingmill.ops.totem -- stacked rotary-axis spindle g-code emit."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from rollingmill import totem
+from rollingmill.ops import totem
 
 
 def _opts(**overrides) -> totem.TotemOpts:

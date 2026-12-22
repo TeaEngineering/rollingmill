@@ -178,8 +178,8 @@ def test_every_tab_is_cut_even_on_long_straight_edges(project):
 def test_rim_toolpath_decimates_dense_ring():
     """A finely sampled circle (a vertex every ~0.05 mm) must collapse to a few arc/line blocks:
     streaming thousands of tiny G01s starves the mill's look-ahead and locks it up."""
-    from rollingmill import vcarve as vc
     from rollingmill.cam import ops
+    from rollingmill.ops import vcarve as vc
 
     r, n = 10.0, 1257  # ~0.05 mm chords
     ring = [(50 + r * math.cos(2 * math.pi * k / n), 50 + r * math.sin(2 * math.pi * k / n)) for k in range(n)]

@@ -2,7 +2,7 @@
 """Host-side cutting-tool library, persisted as JSON at ~/.rollingmill/tools.json.
 
 Each tool carries the geometry needed by path planners (notably
-``rollingmill.relief3D``) plus default feeds/speeds that emitters can use as
+``rollingmill.ops.relief3D``) plus default feeds/speeds that emitters can use as
 sensible defaults when the user does not pass explicit flags.
 
 The library is intentionally dependency-free — ``numpy`` is only imported

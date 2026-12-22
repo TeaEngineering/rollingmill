@@ -1,4 +1,4 @@
-"""Tests for rollingmill.text — pyhershey-backed g-code emit."""
+"""Tests for rollingmill.ops.text — pyhershey-backed g-code emit."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ if sys.version_info >= (3, 12):
         allow_module_level=True,
     )
 
-from rollingmill import text as t2g  # noqa: E402
+from rollingmill.ops import text as t2g  # noqa: E402
 
 
 # ---------- font discovery ----------

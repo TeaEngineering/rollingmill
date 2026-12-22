@@ -1,4 +1,4 @@
-"""Tests for rollingmill.relief3D — greyscale-image → 3D relief g-code."""
+"""Tests for rollingmill.ops.relief3D — greyscale-image → 3D relief g-code."""
 
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ pytest.importorskip("scipy")
 
 from PIL import Image  # noqa: E402
 
-from rollingmill import relief3D, tools  # noqa: E402
+from rollingmill import tools  # noqa: E402
+from rollingmill.ops import relief3D  # noqa: E402
 
 
 @pytest.fixture(autouse=True)

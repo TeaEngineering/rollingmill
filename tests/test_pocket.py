@@ -1,4 +1,4 @@
-"""Tests for rollingmill/pocket.py -- spiral-out roughing pocket g-code emit."""
+"""Tests for rollingmill/ops/pocket.py -- spiral-out roughing pocket g-code emit."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import re
 
 import pytest
 
-from rollingmill import pocket
+from rollingmill.ops import pocket
 
 
 def _words(line: str) -> dict[str, float]:

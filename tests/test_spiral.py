@@ -1,4 +1,4 @@
-"""Tests for rollingmill/spiral.py -- neat-spiral (hypotrochoid) g-code emit."""
+"""Tests for rollingmill/ops/spiral.py -- neat-spiral (hypotrochoid) g-code emit."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from rollingmill import spiral
+from rollingmill.ops import spiral
 
 
 # ---------- helpers ----------

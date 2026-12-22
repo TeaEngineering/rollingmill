@@ -54,7 +54,7 @@ def load_layer(
     exclude: list[str] | None = None,
     tol_mm: float = 0.05,
 ) -> LayerGeom:
-    from rollingmill import vcarve
+    from rollingmill.ops import vcarve
 
     opts = vcarve.VCarveOpts(
         page_h_mm=page_h,

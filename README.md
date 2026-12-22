@@ -210,10 +210,10 @@ Emitters accept `--tool <id>` to pull defaults for `--feed`, `--plunge-feed` and
 Engraving text
 -----
 
-`rollingmill.text` renders a text string to a G-code file using a Hershey stroke font from the `pyhershey` library. Glyphs carry per-character advance-width metrics, so spacing is naturally kerned. The output is plain RS-274 intended to be streamed via the TUI's `--file` flow.
+`rollingmill.ops.text` renders a text string to a G-code file using a Hershey stroke font from the `pyhershey` library. Glyphs carry per-character advance-width metrics, so spacing is naturally kerned. The output is plain RS-274 intended to be streamed via the TUI's `--file` flow.
 
 ```
-python -m rollingmill.text \
+python -m rollingmill.ops.text \
     --text "Parcels" \
     --out /tmp/label.gcode \
     --height 8 \
@@ -233,10 +233,10 @@ The default font is `roman_simplex`. List all available fonts with `--list-fonts
 Drawing spirals
 -----
 
-`rollingmill.spiral` renders [hypotrochoids](https://en.wikipedia.org/wiki/Hypotrochoid), the curve traced when a small toothed wheel rolls inside a fixed toothed ring. You give it the two gear tooth counts and a pen-arm length, and it emits a single closed pen-down/pen-up loop scaled to fit your requested overall radius.
+`rollingmill.ops.spiral` renders [hypotrochoids](https://en.wikipedia.org/wiki/Hypotrochoid), the curve traced when a small toothed wheel rolls inside a fixed toothed ring. You give it the two gear tooth counts and a pen-arm length, and it emits a single closed pen-down/pen-up loop scaled to fit your requested overall radius.
 
 ```
-python -m rollingmill.spiral \
+python -m rollingmill.ops.spiral \
     --ring 96 --rotor 52 --pen 30 \
     --radius 40 --x0 100 --y0 100 \
     --out /tmp/spiral.gcode \
@@ -254,10 +254,10 @@ Then load on the machine: `rollingmill --file /tmp/spiral.gcode`.
 Cutting holes
 -----
 
-`rollingmill.cuthole` mills a round through-hole of a given outer diameter in thin sheet, centred on the workspace origin, leaving a few break-off tabs so the disc stays captive until you finish it with a scalpel/craft knife. The tool follows the *inside* of the hole (cutter-centre radius `OD/2 − tool_dia/2`), so the finished hole diameter equals `--od`.
+`rollingmill.ops.cuthole` mills a round through-hole of a given outer diameter in thin sheet, centred on the workspace origin, leaving a few break-off tabs so the disc stays captive until you finish it with a scalpel/craft knife. The tool follows the *inside* of the hole (cutter-centre radius `OD/2 − tool_dia/2`), so the finished hole diameter equals `--od`.
 
 ```
-python -m rollingmill.cuthole \
+python -m rollingmill.ops.cuthole \
     --od 47 \
     --out /tmp/hole.gcode \
     --tool-dia 5 \
@@ -274,10 +274,10 @@ With `--helix` the tool descends continuously along the arcs (one `--z-step` of 
 Roughing a pocket
 -----
 
-`rollingmill.pocket` roughs/flattens a rectangular area down to a given depth, stepping down `--z-step` mm per level. Each level is entered by a helical ramp round the centre (no straight plunge), then spirals outwards in G02/G03 arcs (rounded-rectangle turns spaced `--stepover` × tool diameter apart), then squares the corners with a perimeter pass. The cutter stays inside the rectangle, so `--width` × `--height` is the finished pocket size.
+`rollingmill.ops.pocket` roughs/flattens a rectangular area down to a given depth, stepping down `--z-step` mm per level. Each level is entered by a helical ramp round the centre (no straight plunge), then spirals outwards in G02/G03 arcs (rounded-rectangle turns spaced `--stepover` × tool diameter apart), then squares the corners with a perimeter pass. The cutter stays inside the rectangle, so `--width` × `--height` is the finished pocket size.
 
 ```
-python -m rollingmill.pocket \
+python -m rollingmill.ops.pocket \
     --width 60 --height 40 --depth 2 \
     --out /tmp/pocket.gcode \
     --tool-dia 3 --stepover 0.45 --z-step 0.5 \
@@ -289,10 +289,10 @@ The workspace origin (X0 Y0 Z0 = top of stock) is the pocket's lower-left corner
 Drawing mazes
 -----
 
-`rollingmill.maze` carves a random rectangular maze using the [`erbsland-maze`](https://pypi.org/project/erbsland-maze/) library, extracts the wall *centerlines* (one stroke per wall, not the outline of a thick wall), and emits a G-code program to scribe the walls. Start- and end-of-path rooms are flagged with small marker squares.
+`rollingmill.ops.maze` carves a random rectangular maze using the [`erbsland-maze`](https://pypi.org/project/erbsland-maze/) library, extracts the wall *centerlines* (one stroke per wall, not the outline of a thick wall), and emits a G-code program to scribe the walls. Start- and end-of-path rooms are flagged with small marker squares.
 
 ```
-python -m rollingmill.maze \
+python -m rollingmill.ops.maze \
     --out /tmp/maze.gcode \
     --width 100 --height 100 \
     --cell 4 --wall 1.7 \
@@ -311,7 +311,7 @@ Then load on the machine: `rollingmill --file /tmp/maze.gcode`.
 3D relief carving
 -----
 
-`rollingmill.relief3D` takes a 2D greyscale image and carves it as a depth-modulated relief: white pixels stay at the top of the stock, black pixels are cut down to the deepest Z. The chosen cutter's tip shape (ball-nose dome, V-bit cone, end-mill disc) is convolved into the heightmap so the finishing pass never tries to dive into detail the bit can't physically reach. The result is a single boustrophedon raster.
+`rollingmill.ops.relief3D` takes a 2D greyscale image and carves it as a depth-modulated relief: white pixels stay at the top of the stock, black pixels are cut down to the deepest Z. The chosen cutter's tip shape (ball-nose dome, V-bit cone, end-mill disc) is convolved into the heightmap so the finishing pass never tries to dive into detail the bit can't physically reach. The result is a single boustrophedon raster.
 
 This is a v1 *finishing pass only* — no roughing, no tool change. Use a ball-nose cutter, and rough out deep regions yourself first if your `--z-min` is more than a millimetre or two below the surface.
 
@@ -324,7 +324,7 @@ pip install "rollingmill[relief]"
 Then:
 
 ```
-python -m rollingmill.relief3D \
+python -m rollingmill.ops.relief3D \
     --image my-photo.png \
     --tool ball_3mm \
     --stock-width 80 --stock-height 30 \
@@ -340,7 +340,7 @@ Then load on the machine: `rollingmill --file /tmp/relief.gcode`.
 V-carving an SVG
 -----
 
-`rollingmill.vcarve` is a general-purpose SVG → G-code converter for a V-bit. It classifies every shape as either a **filled region** or a **stroke-only path** and carves each the right way. A V-bit's groove width and depth are locked together by its half-angle (`depth = clearance / tan(half_angle)`), so:
+`rollingmill.ops.vcarve` is a general-purpose SVG → G-code converter for a V-bit. It classifies every shape as either a **filled region** or a **stroke-only path** and carves each the right way. A V-bit's groove width and depth are locked together by its half-angle (`depth = clearance / tan(half_angle)`), so:
 
 * **filled regions** (bold letterforms, solid logos) are carved along their **medial axis** — plunging deeper where the shape is wider, tapering to sharp points at terminals (classic sign-carving). The medial axis is computed **directly from the vector outline** — the interior of the boundary's Voronoi diagram (`--medial-step` sets how finely the outline is sampled, default 0.15 mm) — with no rasterisation. That is robust where a raster skeletoniser fails: it keeps a clean convex glyph like a diamond (◆) as its full cross instead of collapsing it to a dot, and never loses a tiny dot like the one on a colon. Optionally, `--fill-arcs` fits curved medial runs (the bowls of O/C/S/R) to **G02/G03 arcs**, emitted as **helices** (`G0{2,3} X Y Z I J`) where the fill's depth ramps along the curve (`--fill-arc-tol` sets the tolerance); by default fills emit `G01` only. And
 * **stroke-only paths** (a logo outline, an arrow) are carved along their **vector centreline** at a *constant* depth read directly from the declared stroke width. Using the vector width — rather than rasterising the stroke — avoids cutting too deep where anti-aliased edges blur the line, or where strokes cross and their filled union looks wider than the line really is. Marker arrowheads (`marker-start`/`marker-end`) are expanded and carved too.
@@ -360,7 +360,7 @@ pip install "rollingmill[vcarve]"
 Then:
 
 ```
-python -m rollingmill.vcarve \
+python -m rollingmill.ops.vcarve \
     --svg drawing.svg \
     --tool vbit_60 \
     --page-w 300 --page-h 300 \
@@ -376,10 +376,10 @@ Then load on the machine: `rollingmill --file /tmp/vcarve.gcode`.
 Turning totems on the rotary axis
 -----
 
-`rollingmill.totem` renders a stack of turned-spindle shapes as 4-axis g-code for the MDX-40A with the ZCL-40A rotary attachment. The workpiece extends along **X**, the **A** axis rotates it around X, and each section of the totem is a cross-section shape (cylinder, ellipse, donut, or regular polygon) stacked along the length.
+`rollingmill.ops.totem` renders a stack of turned-spindle shapes as 4-axis g-code for the MDX-40A with the ZCL-40A rotary attachment. The workpiece extends along **X**, the **A** axis rotates it around X, and each section of the totem is a cross-section shape (cylinder, ellipse, donut, or regular polygon) stacked along the length.
 
 ```
-python -m rollingmill.totem \
+python -m rollingmill.ops.totem \
     --out /tmp/totem.gcode \
     --shape cylinder:10:20 \
     --shape hex:12:15 \
@@ -428,7 +428,7 @@ file stays the source of truth: edit it by hand and the page follows). **Write N
 only create, open and upload files below `--root` (default: the project's folder), and write requests must come from
 the page itself (custom header + local Host check).
 
-`facing` ports `rollingmill.pocket`'s spiral (helical entry per level, climb milled, sharp perimeter pass) to the IR.
+`facing` ports `rollingmill.ops.pocket`'s spiral (helical entry per level, climb milled, sharp perimeter pass) to the IR.
 Touch Z0 off on the highest spot; `"depth": 1.0` is how much to remove below it, cut from Z0 down to `-depth`. Then
 re-touch Z0 on the faced surface before the next op. The area is `region.rect` `[x0,y0,x1,y1]` (machine mm), else the
 bounds of `layer`, else the whole stock; `margin` / `inset` grow or shrink it; `overhang` is how far the cutter body reaches past the area edge (default one tool radius = centre on the edge; `0` = cutter edge flush, e.g. facing exactly to the stock edge); `stepdown` (default 0.5), `stepover`
@@ -440,5 +440,5 @@ unreachable area as the `excess` region for a pocket op to clear.
 
 A V-carve can also take `"join_to": "<layer>"` (e.g. `"border"`): grooves that end on the edge of that layer's stroked groove start instead on its centreline at its depth, so the two grooves open into each other without a ridge.
 
-The same layer selection works on the standalone tool: `python -m rollingmill.vcarve --list-layers x.svg`,
+The same layer selection works on the standalone tool: `python -m rollingmill.ops.vcarve --list-layers x.svg`,
 `--layer NAME`, `--element ID`, `--exclude ID`.
