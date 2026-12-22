@@ -161,6 +161,19 @@ def _override_gauge(pct: int) -> str:
     return '[' + ''.join(cells) + ']'
 
 
+def _key_label(key: int) -> str:
+    try:
+        return curses.keyname(key).decode(errors='replace')
+    except curses.error:                       # curses not initialised (tests)
+        return chr(key) if 32 <= key < 127 else str(key)
+
+
+# Keys that would send motion / spindle / origin commands; ignored while an NC job streams.
+_JOB_BLOCKED_KEYS = frozenset(
+    [curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_UP, curses.KEY_DOWN]
+    + [ord(c) for c in 'aAzZ[]sSdD<>mMtTpP'])
+
+
 class TUI:
     def __init__(self, machine: _machine.MDX40A, log_buf: _LogBuffer,
                  tracer: Optional[Tracer] = None):
@@ -336,6 +349,19 @@ class TUI:
                     self._annotate_nc_key('x', 'STOP', job)
                     job.pause()
                     return
+
+        # While an NC job is streaming (RUN or STEP), the mill is executing our
+        # blocks inside an open NC bracket. Anything that sends its own motion,
+        # spindle or origin command (jogs, move-to, RPM, drilling; the WCS dialog opens
+        # but its move/origin edits are blocked in _wcs_handle_key)
+        # preempts the program: a stray move-to once halted a cut mid-file while
+        # the host kept streaming. Only the overrides, jog-speed/step selection,
+        # r/x/q and Esc stay live.
+        if self._job_streaming() and key in _JOB_BLOCKED_KEYS:
+            label = _key_label(key)
+            log.warning("Key %s ignored while an NC job is in progress (q aborts the job)", label)
+            self.annotate(f"KEY {label}  blocked: NC job in progress")
+            return
 
         JOG_KEYS = {
             curses.KEY_RIGHT: ('X', +1),
@@ -982,6 +1008,9 @@ class TUI:
             data.append(self._m.get_wcs_origin(slot))
         self._wcs_data    = data
 
+    def _job_streaming(self) -> bool:
+        return bool(self._cut_job and self._cut_job.in_progress)
+
     def _wcs_handle_key(self, key: int) -> None:
         if key in (27, ord('q'), ord('Q')):       # Esc / q — close
             self._wcs_open = False
@@ -992,6 +1021,12 @@ class TUI:
             self._wcs_sel = min(len(WCS_SLOT_NAMES)-1, self._wcs_sel + 1)
         elif key in (10, 13):                      # Enter — activate
             self._m.set_active_wcs(self._wcs_sel)
+        elif key in (ord('m'), ord('M'), ord('x'), ord('X'), ord('y'), ord('Y'),
+                     ord('z'), ord('Z'), ord('a'), ord('A'), ord('0')) and self._job_streaming():
+            # Move-to and origin edits would preempt or corrupt the program being cut.
+            # Selecting/activating a coordinate system and reloading stay available.
+            log.warning("Coordinate move/origin edits are disabled while an NC job is in progress")
+            self.annotate(f"KEY {chr(key)}  blocked in coords dialog: NC job in progress")
         elif key in (ord('m'), ord('M')):          # Move to stored origin
             if self._wcs_data and self._wcs_data[self._wcs_sel]:
                 ox, oy, oz, oa = self._wcs_data[self._wcs_sel]
