@@ -30,7 +30,7 @@ Cut panel (visible when --file is given):
   x          step — send one block; or, while running, stop after the
              current block (parks back in step mode)
 
-Run: rollingmill [-v|-vv] [--file <file.nc>]   (or: python -m rollingmill.tui)
+Run: rollingmill [-v|-vv] [--file <file.nc> [--resume-line N]]   (or: python -m rollingmill.tui)
 """
 
 import argparse
@@ -261,9 +261,18 @@ class TUI:
 
     # ── NC file ───────────────────────────────────────────────────────────────
 
-    def load_nc_file(self, path: str) -> None:
-        """Load an NC/RML file into the cut panel. Ready to step or run."""
-        self._cut_job = CutJob.from_file(self._m, path)
+    def load_nc_file(self, path: str, **resume) -> None:
+        """Load an NC/RML file into the cut panel. Ready to step or run.
+
+        Keyword arguments (``resume_line`` etc.) start the job part-way through; the plan is
+        written to the log so the operator can check where the tool will go before pressing `r`.
+        """
+        self._cut_job = CutJob.from_file(self._m, path, **resume)
+        plan = self._cut_job.resume_plan
+        if plan is not None:
+            for text in plan.summary():
+                log.warning("%s", text)
+                self.annotate(text)
 
     # ── Colour setup ──────────────────────────────────────────────────────────
 
@@ -1547,6 +1556,15 @@ def main(argv=None) -> int:
                         help='-v INFO  -vv DEBUG')
     parser.add_argument('--file', '-f', metavar='FILE',
                         help='NC/RML file to load in the cut panel')
+    parser.add_argument('--resume-line', type=int, metavar='N',
+                        help='start the job at line N of --file instead of the top: earlier lines are '
+                             'replayed to restore units, feed, spindle etc., then the tool rapids to '
+                             'the X/Y it had reached and descends in Z (walks back to a safe line '
+                             'inside cutter compensation or a canned cycle)')
+    parser.add_argument('--resume-safe-z', type=float, metavar='Z',
+                        help='clearance Z for the resume rapid (default: highest G00 Z in the file)')
+    parser.add_argument('--resume-plunge-feed', type=float, metavar='F',
+                        help="feed for the resume descent (default: the program's own plunge feed)")
     parser.add_argument('--mock', action='store_true',
                         help='Mock USB layer — run without a physical device')
     args = parser.parse_args(argv)
@@ -1558,6 +1576,17 @@ def main(argv=None) -> int:
         rc = lint_file(args.file)
         if rc != 0:
             return rc
+    resume = {}
+    if args.resume_line is not None:
+        if not args.file:
+            parser.error('--resume-line needs --file')
+        resume = dict(resume_line=args.resume_line, resume_safe_z=args.resume_safe_z,
+                      resume_plunge_feed=args.resume_plunge_feed)
+        try:                                   # fail before USB discovery, like the lint
+            CutJob.from_file(None, args.file, **resume)
+        except ValueError as exc:
+            print(f"error: cannot resume at line {args.resume_line}: {exc}", file=sys.stderr)
+            return 2
 
     level = {0: logging.WARNING, 1: logging.INFO}.get(args.verbose, logging.DEBUG)
 
@@ -1583,7 +1612,7 @@ def main(argv=None) -> int:
         m = _machine.MDX40A(link)
         tui = TUI(m, log_buf, t)
         if args.file:
-            tui.load_nc_file(args.file)
+            tui.load_nc_file(args.file, **resume)
         try:
             curses.wrapper(tui.run)
         finally:

@@ -309,24 +309,44 @@ class CutJob:
         self._elapsed_acc   = 0.0            # seconds spent in RUN before the current stretch
         self._run_t0: Optional[float] = None  # monotonic start of the current RUN stretch
         self._estimate_s: Optional[float] = None
+        self.resume_plan = None              # set by from_bytes when resuming part-way
 
     @classmethod
-    def from_bytes(cls, machine: _machine.MDX40A, data: bytes, filename: str = '') -> 'CutJob':
+    def from_bytes(cls, machine: _machine.MDX40A, data: bytes, filename: str = '',
+                   resume_line: Optional[int] = None, resume_safe_z: Optional[float] = None,
+                   resume_plunge_feed: Optional[float] = None) -> 'CutJob':
         """Parse *data* into blocks and return a CutJob ready to be started.
 
         Runs ``check_nc()`` on the parsed blocks and rejects the file with
         ``ValueError`` if any warnings fire — streaming a syntactically
         bad file would crash mid-job.
+
+        With *resume_line*, the job starts part-way through: the blocks before that line are
+        replayed to restore the machine state and replaced by a short preamble (see
+        :mod:`rollingmill.resume`). The plan is kept on ``job.resume_plan``.
         """
         blocks = load_nc_blocks(data)
-        return cls(machine, blocks, filename)
+        plan = None
+        if resume_line is not None:
+            from .resume import resume_plan
+            plan = resume_plan(blocks, resume_line, safe_z=resume_safe_z,
+                               plunge_feed=resume_plunge_feed)
+            blocks = plan.blocks
+            filename = f"{filename} (resume line {plan.line})"
+        job = cls(machine, blocks, filename)
+        job.resume_plan = plan
+        return job
 
     @classmethod
-    def from_file(cls, machine: _machine.MDX40A, path: str) -> 'CutJob':
-        """Read *path*, parse into blocks, return a CutJob ready to be started."""
+    def from_file(cls, machine: _machine.MDX40A, path: str, **resume) -> 'CutJob':
+        """Read *path*, parse into blocks, return a CutJob ready to be started.
+
+        Keyword arguments (``resume_line``, ``resume_safe_z``, ``resume_plunge_feed``) are passed
+        to :meth:`from_bytes`.
+        """
         with open(path, 'rb') as fh:
             data = fh.read()
-        return cls.from_bytes(machine, data, os.path.basename(path))
+        return cls.from_bytes(machine, data, os.path.basename(path), **resume)
 
     # ── Read-only status ──────────────────────────────────────────────────────
 
