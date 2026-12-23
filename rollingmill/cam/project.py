@@ -153,6 +153,7 @@ class Project:
         self.errors = {}
         ctx = self.context()
         ops = [op for op in self.data.get("operations", []) if op.get("enabled", True) is not False]
+        ctx.ops = ops
         planned: dict[str, OpPlan] = {}
         # V-carves first: pockets may clear a V-carve's over-width region (even one that runs after them)
         for phase in (lambda o: o["type"] == "vcarve", lambda o: o["type"] != "vcarve"):

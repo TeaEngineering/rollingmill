@@ -119,6 +119,10 @@ OP_SCHEMA: dict[str, dict] = {
             _f("min_depth", "Min depth (mm)", default=0.0),
             _f("surface", "Surface below Z0 (mm)", default=0.0,
                help="carve from a surface this far below Z0, e.g. the floor of a pocket the text is set into"),
+            _f("travel_clearance", "Travel height in pocket (mm)", default=1.0, min=0,
+               help="when carving inside a pocket (surface above), hop between grooves this far above the pocket floor "
+                    "instead of retracting to the safe height; 0 = always retract fully"),
+            _f("pocket", "Pocket op", "text", help="id of the pocket op the carving sits in (blank = find it automatically)"),
             _f("overwidth", "Over-width shapes", "select", default="flat", options=["flat", "clamp"],
                help="flat: follow the unreachable core's contour; clamp: flatten the groove along the midline"),
             _f("join_to", "Join grooves to layer", "layer", help="start grooves that end on this layer's stroke at its depth"),

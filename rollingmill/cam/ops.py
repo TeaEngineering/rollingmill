@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from shapely.geometry import LineString, Polygon, box
@@ -29,6 +29,7 @@ class Context:
     tools: dict[str, Tool]
     page_w: float = 0.0
     page_h: float = 0.0
+    ops: list = field(default_factory=list)  # the project's operation dicts, in order
     _geoms: dict | None = None
 
     def __post_init__(self):
@@ -256,14 +257,31 @@ def plan_vcarve(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
     paths = vc._order_paths(paths)
 
     pos = None
+    surface = float(op.get("surface", 0.0))
+    # Carving inside a pocket: hop between grooves just above the pocket floor instead of retracting to the safe
+    # height (a lot of wasted Z travel over lettering), but only where the straight hop stays inside the pocket.
+    lowz, safe_hop = None, None
+    if surface > 0:
+        clearance = float(op.get("travel_clearance", 1.0))
+        pocket = _find_pocket(op, ctx, surface, plan.regions.get("target"), plan)
+        if pocket is not None and clearance > 0:
+            lowz = min(ctx.z_safe, clearance)
+            r_top = max(0.0, surface - clearance) * tan_t  # cone radius where the tool crosses the stock top
+
+            def safe_hop(a, c, region=pocket, r=r_top):
+                return region.contains(LineString([a, c]).buffer(r + 0.05))
+
     for gi, path in enumerate(paths):
         passes = list(vc._passes_for(path, opts))
         for k, (seg, arcs) in enumerate(passes):
             b.group(f"groove {gi + 1} pass {k + 1}/{len(passes)}", "groove")
             sx, sy, sz = seg[0]
             if k == 0 or pos is None or abs(pos[0] - sx) > 1e-6 or abs(pos[1] - sy) > 1e-6:
-                b.move_to_xy(sx, sy)
-                b.rapid(sx, sy, min(ctx.z_safe, 0.5))
+                if lowz is not None and b.pos is not None and b.pos[2] <= lowz + 1e-9 and safe_hop((b.pos[0], b.pos[1]), (sx, sy)):
+                    b.rapid(sx, sy, lowz)
+                else:
+                    b.move_to_xy(sx, sy)
+                b.rapid(sx, sy, min(ctx.z_safe, 0.5, lowz if lowz is not None else 0.5))
             b.plunge_to(sz) if abs((b.pos[2] if b.pos else 0) - sz) > 1e-9 else None
             for i in range(len(seg) - 1):
                 x, y, z = seg[i + 1]
@@ -273,12 +291,42 @@ def plan_vcarve(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
                 else:
                     b.line(x, y, z)
             pos = (seg[-1][0], seg[-1][1])
-        b.retract()
+        if lowz is not None:
+            if b.pos[2] < lowz:
+                b.rapid(b.pos[0], b.pos[1], lowz)
+        else:
+            b.retract()
         pos = None
-    surface = float(op.get("surface", 0.0))
+    b.retract()
     if surface:
         _lower_surface(plan, surface, ctx.z_safe)
     return plan
+
+
+def _find_pocket(op: dict, ctx: Context, surface: float, target, plan: OpPlan):
+    """The outline of the earlier pocket this carving sits in: ``op["pocket"]`` (an op id), else the pocket op before
+    it whose depth equals ``surface`` and whose outline holds the carving. Read from the project's operations rather
+    than their plans, because V-carves are planned before pockets. None (with a note) when there isn't one."""
+    want = op.get("pocket")
+    for other in ctx.ops:
+        if other.get("id") == op.get("id"):
+            break
+        if other.get("type") != "pocket" or other.get("enabled", True) is False or not other.get("layer"):
+            continue
+        if want is not None and other.get("id") != want:
+            continue
+        if want is None and abs(float(other.get("depth", -1.0)) - surface) > 1e-6:
+            continue
+        region = ctx.layer(other["layer"], other.get("elements"), other.get("exclude")).shapes
+        if want is None and target is not None and not target.is_empty and not region.buffer(0.05).contains(target):
+            continue
+        return region.buffer(-0.05)
+    plan.notes.append(
+        "surface is set but no earlier pocket of that depth holds this carving"
+        + (f" (op {want!r} not found)" if want else "")
+        + ": retracting to the safe height between grooves"
+    )
+    return None
 
 
 def _lower_surface(plan: OpPlan, surface: float, z_safe: float) -> None:

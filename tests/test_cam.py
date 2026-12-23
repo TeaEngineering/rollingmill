@@ -301,6 +301,34 @@ def test_contour_entry_drop_and_unsupported_modes(tmp_path):
         assert "entry" in prj.errors["op"]
 
 
+def test_vcarve_in_a_pocket_hops_low_between_grooves(tmp_path):
+    def build(with_pocket):
+        body = ('<rect id="pk" x="5" y="5" width="50" height="30" style="fill:none;stroke:#f0f;stroke-width:0.2"/>'
+                '<path id="l1" d="M 12 15 H 22" style="fill:none;stroke:#000;stroke-width:1.5"/>'
+                '<path id="l2" d="M 32 25 H 42" style="fill:none;stroke:#000;stroke-width:1.5"/>')
+        f = _write_svg_project(tmp_path, body, {"type": "pocket", "id": "pocket", "depth": 1, "elements": ["pk"]})
+        d = json.loads(f.read_text())
+        d["tools"].append({"id": "v90", "name": "V", "type": "v_bit", "diameter_mm": 6.0, "length_mm": 30.0,
+                           "flute_length_mm": 10.0, "shank_diameter_mm": 6.0, "flutes": 2, "firmware_slot": 2,
+                           "feed_mm_min": 300.0, "plunge_feed_mm_min": 80.0, "spindle_rpm": 12000, "half_angle_deg": 45})
+        carve = {"id": "carve", "type": "vcarve", "layer": "g", "elements": ["l1", "l2"], "tool": "v90",
+                 "max_depth": 0.7, "surface": 1}
+        d["operations"] = ([d["operations"][0]] if with_pocket else []) + [carve]
+        f.write_text(json.dumps(d))
+        prj = Project.load(f)
+        plans = {p.id: p for p in prj.plan_all()}
+        assert not prj.errors, prj.errors
+        return plans["carve"]
+
+    low = build(True)
+    heights = sorted({round(m.z, 3) for m in low.moves if m.kind == "rapid"})
+    assert 5.0 in heights and 0.0 in heights  # safe height only to start/finish; hops at 1 mm above the floor
+    assert sum(m.kind == "rapid" and m.z == 5.0 for m in low.moves) <= 2
+    high = build(False)  # no pocket to hop inside: full retracts, and it says so
+    assert sum(m.kind == "rapid" and m.z == 5.0 for m in high.moves) > 2
+    assert any("no earlier pocket" in n for n in high.notes)
+
+
 def test_separate_pockets_are_cut_one_after_another(tmp_path):
     body = ('<rect x="5" y="5" width="12" height="12" style="fill:#000"/>'
             '<rect x="40" y="5" width="12" height="12" style="fill:#000"/>')
