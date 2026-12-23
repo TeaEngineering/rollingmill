@@ -333,3 +333,57 @@ def test_elapsed_clock_runs_only_while_running(monkeypatch):
     job.pause()
     now[0] += 50                      # paused time is not counted
     assert job.elapsed_s == 5
+
+
+# ── ack watchdog restarts while the mill is moving ───────────────────────────
+
+class _StalledMockUSB(MdxMockUSB):
+    """Counter never advances, so every block stays in flight."""
+
+    def vend_get(self, wValue: int, length: int) -> bytes:
+        if wValue == 0x0200 and length >= 4:
+            return (0).to_bytes(4, 'big')
+        return super().vend_get(wValue, length)
+
+
+def _stalled_job(monkeypatch):
+    m = MDX40A(_StalledMockUSB())
+    job = CutJob.from_bytes(m, b'G00 X0.0\\rG00 Y0.0\\r', 'test.nc')
+    clock = [1000.0]
+    monkeypatch.setattr('rollingmill.cutjob.time.monotonic', lambda: clock[0])
+    job.run()
+    return m, job, clock
+
+
+def test_ack_timeout_fires_when_mill_is_not_moving(monkeypatch):
+    m, job, clock = _stalled_job(monkeypatch)
+    job.service()
+    clock[0] += CutJob._WAIT_TIMEOUT + 1
+    job.service()
+    assert job.state == CutJob.ERROR
+    assert 'timeout waiting for NC counter' in job.error
+
+
+def test_ack_timeout_is_restarted_by_axis_motion(monkeypatch):
+    m, job, clock = _stalled_job(monkeypatch)
+    # Travel 2 mm every 40 s: well past one 60 s window in total, never stuck for 60 s.
+    for i in range(1, 6):
+        clock[0] += 40
+        m.state.x_mm = 2.0 * i
+        job.service()
+        assert job.state == CutJob.RUN, f'errored at step {i}'
+    # Then the mill stops moving for a full window: now it is a timeout.
+    clock[0] += CutJob._WAIT_TIMEOUT + 1
+    job.service()
+    assert job.state == CutJob.ERROR
+
+
+def test_sub_millimetre_creep_does_not_restart_the_watchdog(monkeypatch):
+    m, job, clock = _stalled_job(monkeypatch)
+    for i in range(1, 3):
+        clock[0] += 25
+        m.state.y_mm = 0.4 * i          # creeps to 0.8 mm, never 1 mm from the anchor
+        job.service()
+    clock[0] += 11                       # 61 s since the job started
+    job.service()
+    assert job.state == CutJob.ERROR

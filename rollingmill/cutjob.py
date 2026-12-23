@@ -292,6 +292,12 @@ class CutJob:
     ERROR = 'error'
 
     _WAIT_TIMEOUT = 60.0   # seconds to wait for NC counter to advance after a block
+    # The counter only advances when the mill pulls a block from its buffer, so
+    # a queue of long moves legitimately stalls it for minutes. The watchdog is
+    # therefore restarted whenever any axis has travelled this far (mm, or deg
+    # for A) since the last restart: only a mill that is neither consuming nor
+    # moving counts as stuck.
+    _MOTION_RESET_MM = 1.0
 
     # ── Construction ──────────────────────────────────────────────────────────
 
@@ -306,6 +312,7 @@ class CutJob:
         self._in_flight     = False
         self._wait_expected = 0
         self._wait_deadline = 0.0
+        self._wait_anchor: Optional[tuple] = None   # axis position when the watchdog last restarted
         self._elapsed_acc   = 0.0            # seconds spent in RUN before the current stretch
         self._run_t0: Optional[float] = None  # monotonic start of the current RUN stretch
         self._estimate_s: Optional[float] = None
@@ -494,12 +501,25 @@ class CutJob:
                 f"counter at {v}, expected {self._wait_expected}"
             )
             return
+        self._note_motion()
         if time.monotonic() > self._wait_deadline:
             self._set_error(
                 f"timeout waiting for NC counter (have {v}, expected {self._wait_expected})"
             )
 
     # ── Internal helpers ──────────────────────────────────────────────────────
+
+    def _axis_pos(self) -> tuple:
+        st = self._m.state
+        return (st.x_mm, st.y_mm, st.z_mm, st.a_deg)
+
+    def _note_motion(self) -> None:
+        """Restart the ack watchdog if any axis has moved >= _MOTION_RESET_MM."""
+        pos = self._axis_pos()
+        a = self._wait_anchor
+        if a is None or any(abs(p - q) >= self._MOTION_RESET_MM for p, q in zip(pos, a)):
+            self._wait_anchor   = pos
+            self._wait_deadline = time.monotonic() + self._WAIT_TIMEOUT
 
     def _send_next_or_finish(self) -> None:
         """Send self._blocks[self._idx]; or if no more blocks, transition to DONE."""
@@ -517,6 +537,7 @@ class CutJob:
             self._m.bulk_write(block)
             self._wait_expected = (before + len(block)) & 0xFFFFFFFF
             self._wait_deadline = time.monotonic() + self._WAIT_TIMEOUT
+            self._wait_anchor   = self._axis_pos()
             self._in_flight     = True
         except Exception as exc:
             self._set_error(str(exc))
