@@ -98,6 +98,12 @@ def _move_len(m: Move, px: float, py: float, pz: float) -> float:
     return math.dist((px, py, pz), (m.x, m.y, m.z))
 
 
+#: How an operation gets down to each cutting depth. ``helix``: a circular helix in open space; ``ramp``: descend
+#: along the path being cut; ``drop``: plunge straight down. See :meth:`Builder.helix_down`, :meth:`Builder.ramp_ring`
+#: and :meth:`Builder.drop`.
+ENTRY_MODES = ("helix", "ramp", "drop")
+
+
 class Builder:
     """Small helper to append moves with sensible retract/plunge behaviour."""
 
@@ -140,3 +146,56 @@ class Builder:
 
     def arc(self, x: float, y: float, z: float, cx: float, cy: float, cw: bool) -> None:
         self._add(Move("arc", x, y, z, self.feed, cx, cy, cw))
+
+    # -- entry moves: ways of getting down to a cutting depth ---------------------------------
+    def drop(self, x: float, y: float, z_from: float, z: float) -> None:
+        """Straight plunge at (x, y): rapid to ``z_from`` then feed down to ``z``."""
+        self.move_to_xy(x, y)
+        self.rapid(x, y, z_from)
+        self.plunge_to(z)
+
+    def helix_down(
+        self, cx: float, cy: float, r: float, z_from: float, z: float, ramp_deg: float, cw: bool, start_angle: float = 0.0,
+        z_clear: float | None = None,
+    ) -> None:
+        """Descend from ``z_from`` to ``z`` on a circular helix (tool-centre path), then one flat lap at ``z``.
+
+        Written as quarter-circle G02/G03 arcs with Z falling linearly with angle, at most ``ramp_deg`` steep. Starts
+        at ``start_angle`` on the circle and ends there, at ``z``. With ``z_clear`` the tool rapids down to that height
+        first and then feeds to ``z_from`` before the helix, e.g. to start the helix exactly on a surface."""
+        sign = -1.0 if cw else 1.0
+        sx, sy = cx + r * math.cos(start_angle), cy + r * math.sin(start_angle)
+        self.move_to_xy(sx, sy)
+        self.rapid(sx, sy, z_from if z_clear is None else z_clear)
+        if z_clear is not None and z_clear > z_from + 1e-9:
+            self.plunge_to(z_from)
+        need = (z_from - z) / math.tan(math.radians(ramp_deg))  # path length of the ramp
+        quarters = max(4, math.ceil(need / r / (math.pi / 2) - 1e-9))
+        ang = start_angle
+        for k in range(quarters):
+            ang += sign * math.pi / 2
+            self.arc(cx + r * math.cos(ang), cy + r * math.sin(ang), z_from + (z - z_from) * (k + 1) / quarters, cx, cy, cw)
+        for _ in range(4):  # one lap at full depth cleans up the ramp
+            ang += sign * math.pi / 2
+            self.arc(cx + r * math.cos(ang), cy + r * math.sin(ang), z, cx, cy, cw)
+
+    def ramp_ring(self, ring, z_from: float, z: float, ramp_deg: float) -> int:
+        """Descend by spiralling round ``ring`` (a closed point list) as many laps as ``ramp_deg`` needs, then one flat
+        lap at ``z`` to clean up. Starts and ends at the ring's first point. Returns the laps of the ramp."""
+        start = ring[0]
+        self.move_to_xy(*start)
+        self.rapid(start[0], start[1], z_from)
+        seg = [math.dist(ring[i], ring[i + 1]) for i in range(len(ring) - 1)]
+        perim = sum(seg)
+        need = (z_from - z) / math.tan(math.radians(ramp_deg))
+        laps = max(1, math.ceil(need / perim)) if perim > 1e-9 else 1
+        total = laps * perim
+        s = 0.0
+        for _ in range(laps):
+            for i, d in enumerate(seg):
+                s += d
+                x, y = ring[i + 1]
+                self.line(x, y, z_from + (z - z_from) * min(1.0, s / total))
+        for x, y in ring[1:]:
+            self.line(x, y, z)
+        return laps

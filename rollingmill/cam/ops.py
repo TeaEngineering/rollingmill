@@ -11,7 +11,7 @@ from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
 from rollingmill.cam import paths as pth
-from rollingmill.cam.ir import Builder, OpPlan
+from rollingmill.cam.ir import ENTRY_MODES, Builder, OpPlan
 from rollingmill.cam.layers import LayerGeom, load_chains, load_layer, svg_size_mm
 from rollingmill.tools import Tool
 
@@ -118,19 +118,37 @@ def _densify(pts, step: float):
     return out
 
 
-def _cut_ring(b: Builder, ring, z: float, link_ok=None) -> None:
-    """Cut one closed ring at depth ``z``: link/plunge to its start, then run it."""
+def _cut_ring(b: Builder, ring, z: float, link_ok=None, helix=None) -> None:
+    """Cut one closed ring at depth ``z``: link to its start, or (if it cannot be reached at depth) spiral down onto it.
+
+    ``helix`` = ``(z_from, ramp_deg)`` gives that spiral entry; without it the tool plunges."""
     start = ring[0]
     if b.pos is None or (abs(b.pos[0] - start[0]) > 1e-6 or abs(b.pos[1] - start[1]) > 1e-6):
         if b.pos is not None and b.pos[2] <= z + 1e-6 and link_ok is not None and link_ok((b.pos[0], b.pos[1]), start):
             b.line(start[0], start[1], z)
+        elif helix is not None:
+            b.ramp_ring(ring, helix[0], z, helix[1])
+            return
         else:
             b.move_to_xy(*start)
             b.rapid(start[0], start[1], min(b.z_safe, 0.5))
             b.plunge_to(z)
     elif b.pos[2] > z + 1e-6:
+        if helix is not None:
+            b.ramp_ring(ring, helix[0], z, helix[1])
+            return
         b.plunge_to(z)
     _emit_polyline(b, ring, lambda x, y: z)
+
+
+def _entry_mode(op: dict, default: str, allowed: tuple[str, ...]) -> str:
+    """The operation's ``entry``: how it gets down to depth (helix / ramp / drop), checked against what it supports."""
+    mode = str(op.get("entry", default)).lower()
+    if mode not in ENTRY_MODES:
+        raise ValueError(f"{op['id']}: entry must be one of {', '.join(ENTRY_MODES)}, got {mode!r}")
+    if mode not in allowed:
+        raise ValueError(f"{op['id']}: a {op['type']} operation supports entry {' or '.join(allowed)}, not {mode!r}")
+    return mode
 
 
 def _levels(depth: float, step: float) -> list[float]:
@@ -257,7 +275,22 @@ def plan_vcarve(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
             pos = (seg[-1][0], seg[-1][1])
         b.retract()
         pos = None
+    surface = float(op.get("surface", 0.0))
+    if surface:
+        _lower_surface(plan, surface, ctx.z_safe)
     return plan
+
+
+def _lower_surface(plan: OpPlan, surface: float, z_safe: float) -> None:
+    """Re-reference a plan planned from the top (Z0) to a surface ``surface`` mm lower, e.g. the floor of a pocket
+    the carving sits in: every cutting depth and approach height moves down by that much; safe-height rapids stay."""
+    for m in plan.moves:
+        if not (m.kind == "rapid" and m.z >= z_safe - 1e-9):
+            m.z -= surface
+    for g in plan.groups:
+        g.z_min -= surface
+    plan.params["surface"] = surface
+    plan.notes.append(f"carved from a surface {surface:g} mm below Z0 (e.g. the floor of a pocket)")
 
 
 def _join_to_stroke(paths, g, tan_t, eff, plan, name, tol, art=None):
@@ -475,30 +508,85 @@ def plan_pocket(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
             + ("; add a smaller-tool pocket with region.uncleared_by to clean them up" if mask is None else "")
         )
     step = float(op.get("stepover", 0.45)) * tool.diameter_mm
-    rings_by_level: list = []
-    cur = centers
-    while not cur.is_empty:
-        rings_by_level.append(cur)
-        cur = cur.buffer(-step)
-    # cut inner -> outer so the last pass is the finishing pass along the wall
-    sequence = []
-    for lvl in reversed(rings_by_level):
-        sequence += _rings(lvl, cw=not op.get("conventional", False))
     # coverage guard: bands between rings are <= stepover*dia < dia, fine.
     stepdown = _step(op, tool, 0.5)
-    safe = centers.buffer(1e-4)
-
-    def link_ok(a, bb):
-        return safe.contains(LineString([a, bb]))
-
     levels = _levels(depth, stepdown)
-    for li, z in enumerate(levels):
-        for ri, ring in enumerate(sequence):
-            b.group(f"level {li + 1}/{len(levels)} ring {ri + 1}", "ring")
-            ring = _rotate_to(ring, b.pos[:2]) if b.pos else ring
-            _cut_ring(b, ring, z, link_ok)
-        b.retract()
-    plan.notes.append(f"{len(levels)} level(s) x {len(sequence)} ring(s), stepover {step:.2f} mm")
+    # Separate pockets are cut one after another (all levels of one, then the next), not level by level across
+    # all of them, so the cutter does not keep travelling between them. Nearest-neighbour order.
+    parts = sorted(_polys(centers), key=lambda g: (g.centroid.x, g.centroid.y))
+    ordered = []
+    here = None
+    while parts:
+        k = 0 if here is None else min(range(len(parts)), key=lambda i: math.dist(parts[i].centroid.coords[0], here))
+        ordered.append(parts.pop(k))
+        here = ordered[-1].centroid.coords[0]
+    total_rings = 0
+    mode = _entry_mode(op, "helix", ("helix", "ramp", "drop"))
+    min_helix = float("inf")
+    helix_dia = float(op.get("helix_dia", 5.0))
+    ramp_deg = float(op.get("ramp_deg", 5.0))
+    if not 0.5 <= ramp_deg <= 90.0:
+        raise ValueError(f"{op['id']}: ramp_deg must be between 0.5 and 90, got {ramp_deg:g}")
+    for pi, part in enumerate(ordered):
+        rings_by_level: list = []
+        cur = part
+        while not cur.is_empty:
+            rings_by_level.append(cur)
+            cur = cur.buffer(-step)
+        # cut inner -> outer so the last pass is the finishing pass along the wall
+        sequence = []
+        for lvl in reversed(rings_by_level):
+            sequence += _rings(lvl, cw=not op.get("conventional", False))
+        total_rings += len(sequence)
+        safe = part.buffer(1e-4)
+
+        def link_ok(a, bb, safe=safe):
+            return safe.contains(LineString([a, bb]))
+
+        tag = f"pocket {pi + 1}/{len(ordered)} " if len(ordered) > 1 else ""
+        # How each level gets down (op "entry"): a plain helix in the roomiest spot (default), a ramp round one ring,
+        # or a plunge. A pocket too narrow for the helix falls back to the ring ramp.
+        from shapely.ops import polylabel
+
+        helix = None
+        if mode == "helix":
+            try:
+                c = polylabel(part, tolerance=0.05)
+                rh = min(helix_dia / 2.0, part.boundary.distance(c) - 0.05)
+                if rh >= 0.4:
+                    helix = (c.x, c.y, rh)
+            except Exception:  # noqa: BLE001 - degenerate sliver
+                helix = None
+            if helix is None:
+                plan.warnings.append(
+                    f"{tag or 'pocket '}is too narrow for a {helix_dia:g} mm helix; entering by spiralling round a ring"
+                )
+            else:
+                min_helix = min(min_helix, 2 * helix[2])
+        ring_entry = mode == "ramp" or (mode == "helix" and helix is None)
+        order = list(range(len(sequence)))
+        if ring_entry:  # start on the innermost ring long enough to ramp round
+            lengths = [sum(math.dist(r[i], r[i + 1]) for i in range(len(r) - 1)) for r in sequence]
+            big = [i for i, ln in enumerate(lengths) if ln >= 3 * tool.diameter_mm]
+            first = big[0] if big else max(order, key=lengths.__getitem__)
+            order = [first] + [i for i in order if i != first]
+        for li, z in enumerate(levels):
+            z_from = min((levels[li - 1] if li else 0.0) + 0.5, ctx.z_safe)
+            if helix is not None:
+                b.group(f"{tag}level {li + 1}/{len(levels)} helix", "entry")
+                b.helix_down(*helix, z_from, z, ramp_deg, cw=not op.get("conventional", False))
+            for ri in order:
+                b.group(f"{tag}level {li + 1}/{len(levels)} ring {ri + 1}", "ring")
+                ring = _rotate_to(sequence[ri], b.pos[:2]) if b.pos else sequence[ri]
+                _cut_ring(b, ring, z, link_ok, helix=None if mode == "drop" else (z_from, ramp_deg))
+            b.retract()
+    plan.notes.append(
+        f"{len(levels)} level(s) x {total_rings} ring(s)"
+        + (f" in {len(ordered)} separate pockets, cut one after another" if len(ordered) > 1 else "")
+        + f", stepover {step:.2f} mm; entry: "
+        + (f"{min_helix:g} mm helix ({ramp_deg:g} deg)" if mode == "helix" and min_helix < float("inf") else
+           f"ramp round a ring ({ramp_deg:g} deg)" if mode != "drop" else "plunge")
+    )
     return plan
 
 
@@ -587,9 +675,12 @@ def plan_profile(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
     stepdown = _step(op, tool, 1.0)
     levels = _levels(depth, stepdown)
     conventional = bool(op.get("conventional", False))
+    mode = _entry_mode(op, "ramp", ("ramp", "drop"))
     ramp_deg = float(op.get("ramp_deg", 45.0))
     if not 1.0 <= ramp_deg <= 90.0:
         raise ValueError(f"{op['id']}: ramp_deg must be between 1 and 90, got {ramp_deg:g}")
+    if mode == "drop":
+        ramp_deg = 90.0
     tan = math.tan(math.radians(ramp_deg))
     clearance = min(ctx.z_safe, 0.5)
     for ri, loop in enumerate(loops):
@@ -743,16 +834,19 @@ def plan_facing(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
         cur[0], cur[1] = 0.0, -bb
 
     r_h = rhos[0]
+    mode = _entry_mode(op, "helix", ("helix", "drop"))
+    ramp_deg = float(op.get("ramp_deg", 5.0))
+    if not 0.5 <= ramp_deg <= 90.0:
+        raise ValueError(f"{op['id']}: ramp_deg must be between 0.5 and 90, got {ramp_deg:g}")
     z_prev = 0.0  # Z0 = highest spot, so the first level starts in air / at the surface
+    sx, sy = world(0.0, -r_h)
+    wcx, wcy = world(0.0, 0.0)
     for i, z in enumerate(levels, 1):
         b.group(f"level {i}/{n} (Z{z:.2f})", "pass")
-        sx, sy = world(0.0, -r_h)
-        b.move_to_xy(sx, sy)
-        b.rapid(sx, sy, z_prev + 0.5)
-        b.plunge_to(z_prev)  # down to the previous floor (the surface at the highest spot on the first level)
-        # helical entry: two half turns round the centre, descending z_prev -> z
-        arc_to(0.0, -r_h, 0.0, r_h, 0.0, 0.0, (z_prev + z) / 2.0)
-        arc_to(0.0, r_h, 0.0, -r_h, 0.0, 0.0, z)
+        if mode == "helix":  # down to this level on a helix round the middle, starting where the spiral starts
+            b.helix_down(wcx, wcy, r_h, z_prev, z, ramp_deg, cw=not ccw, start_angle=math.atan2(sy - wcy, sx - wcx), z_clear=z_prev + 0.5)
+        else:
+            b.drop(sx, sy, z_prev + 0.5, z)
         z_prev = z
         cur[0], cur[1] = 0.0, -r_h
         for rho in rhos:
@@ -844,9 +938,12 @@ def plan_roundover(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
         z = -R + (R + rb) * math.cos(th) - rb
         spots.append((th, dist, z))
     conventional = bool(op.get("conventional", False))
+    mode = _entry_mode(op, "ramp", ("ramp", "drop"))
     ramp_deg = float(op.get("ramp_deg", 45.0))
     if not 1.0 <= ramp_deg <= 90.0:
         raise ValueError(f"{op['id']}: ramp_deg must be between 1 and 90, got {ramp_deg:g}")
+    if mode == "drop":
+        ramp_deg = 90.0
     # every offset is computed before any move is written, so an unsupported shape aborts the whole operation
     steps = [[_offset(op, c, dist) for c in chains] for _th, dist, _z in spots]
     clearance = min(ctx.z_safe, 0.5)

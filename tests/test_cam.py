@@ -222,6 +222,95 @@ def test_profile_ramps_in_and_keeps_tabs_fixed_between_levels(project):
         assert sum(abs(c.z - floor) < 1e-6 and abs(a.z - floor) > 1e-6 for a, c in zip(ms, ms[1:], strict=False)) == 4
 
 
+def test_pocket_levels_spiral_down_on_a_plain_helix(tmp_path):
+    f = _write_svg_project(tmp_path, '<rect x="10" y="5" width="30" height="25" style="fill:#000"/>',
+                           {"type": "pocket", "depth": 3, "stepdown": 1.5, "ramp_deg": 8, "helix_dia": 5})
+    plan = {p.id: p for p in Project.load(f).plan_all()}["op"]
+    helix = [m for m in plan.moves if m.kind == "arc" and plan.groups[m.group].label.endswith("helix")]
+    assert helix, "no helix entry"
+    radii = {round(math.hypot(m.x - m.cx, m.y - m.cy), 3) for m in helix}
+    assert radii == {2.5}  # one circle, 5 mm across, for every level
+    prev, vertical, worst = None, 0, 0.0
+    for m in plan.moves:
+        if prev and m.z < prev.z - 1e-6:
+            if m.kind == "arc":
+                worst = max(worst, math.degrees(math.atan2(prev.z - m.z, 2.5 * math.pi / 2)))
+            elif m.kind == "line" and math.hypot(m.x - prev.x, m.y - prev.y) < 1e-9:
+                vertical += 1
+        prev = m
+    assert vertical == 0 and 0 < worst <= 8.1
+
+
+def test_pocket_too_narrow_for_the_helix_shrinks_it_or_spirals_a_ring(project):
+    plan = {p.id: p for p in Project.load(project).plan_all()}["clear"]  # a 2 mm wide groove core
+    prev = None
+    for m in plan.moves:
+        assert not (prev and m.kind == "line" and m.z < prev.z - 1e-6 and (m.x, m.y) == (prev.x, prev.y))
+        prev = m
+
+
+def _vertical_feeds(plan):
+    prev, n = None, 0
+    for m in plan.moves:
+        if prev and m.kind == "line" and m.z < prev.z - 1e-6 and math.hypot(m.x - prev.x, m.y - prev.y) < 1e-9:
+            n += 1
+        prev = m
+    return n
+
+
+@pytest.mark.parametrize("entry", ["helix", "ramp", "drop"])
+def test_pocket_entry_modes(tmp_path, entry):
+    f = _write_svg_project(tmp_path, '<rect x="10" y="5" width="30" height="25" style="fill:#000"/>',
+                           {"type": "pocket", "depth": 3, "stepdown": 1.5, "entry": entry})
+    plan = {p.id: p for p in Project.load(f).plan_all()}["op"]
+    labels = [g.label for g in plan.groups]
+    assert any(label.endswith("helix") for label in labels) == (entry == "helix")
+    assert (_vertical_feeds(plan) > 0) == (entry == "drop")
+    assert plan.params and min(m.z for m in plan.moves) == pytest.approx(-3.0)
+
+
+def test_facing_entry_modes(tmp_path):
+    def plan_for(entry):
+        f = _write_svg_project(tmp_path, '<rect x="10" y="5" width="30" height="25" style="fill:#000"/>',
+                               {"type": "facing", "depth": 1, "stepdown": 0.5, "entry": entry})
+        return {p.id: p for p in Project.load(f).plan_all()}["op"]
+
+    def deepest_drop(plan):  # longest purely vertical feed
+        prev, best = None, 0.0
+        for m in plan.moves:
+            if prev and m.kind == "line" and math.hypot(m.x - prev.x, m.y - prev.y) < 1e-9:
+                best = max(best, prev.z - m.z)
+            prev = m
+        return best
+
+    # the helix starts on the previous floor (a 0.5 mm feed through cleared air); a drop plunges into the stock
+    assert deepest_drop(plan_for("helix")) <= 0.5 + 1e-9
+    assert deepest_drop(plan_for("drop")) >= 1.0 - 1e-9
+
+
+def test_contour_entry_drop_and_unsupported_modes(tmp_path):
+    body = '<rect x="10" y="5" width="30" height="25" style="fill:#000"/>'
+    f = _write_svg_project(tmp_path, body, {"type": "profile", "side": "outside", "depth": 3, "entry": "drop"})
+    prj = Project.load(f)
+    plan = {p.id: p for p in prj.plan_all()}["op"]
+    assert _vertical_feeds(plan) > 0
+    for op, bad in (({"type": "profile", "depth": 3}, "helix"), ({"type": "pocket", "depth": 3}, "sideways")):
+        f = _write_svg_project(tmp_path, body, dict(op, entry=bad))
+        prj = Project.load(f)
+        prj.plan_all()
+        assert "entry" in prj.errors["op"]
+
+
+def test_separate_pockets_are_cut_one_after_another(tmp_path):
+    body = ('<rect x="5" y="5" width="12" height="12" style="fill:#000"/>'
+            '<rect x="40" y="5" width="12" height="12" style="fill:#000"/>')
+    f = _write_svg_project(tmp_path, body, {"type": "pocket", "depth": 3, "stepdown": 1})
+    plan = {p.id: p for p in Project.load(f).plan_all()}["op"]
+    xs = [m.x for m in plan.moves if m.kind != "rapid" and m.z < -0.1]
+    switches = sum((a < 30) != (b < 30) for a, b in zip(xs, xs[1:], strict=False))
+    assert switches == 1  # all levels of the first pocket, then all of the second
+
+
 def test_arcs_under_tabs_become_helices(project):
     d = json.loads(project.read_text())
     d["operations"][-1]["tabs"] = {"count": 3, "width": 5, "height": 1}
