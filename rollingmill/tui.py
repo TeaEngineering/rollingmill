@@ -616,7 +616,8 @@ class TUI:
         self.annotate(
             f"KEY {key_label}  {action}  "
             f"state={job.state}  block={job.block_idx}/{job.total}  "
-            f"file={job.filename!r}"
+            + (f"orig_line={job.orig_line_at(job.block_idx)}  " if job.resume_plan else "")
+            + f"file={job.filename!r}"
         )
 
     @staticmethod
@@ -1498,6 +1499,11 @@ class TUI:
                 break
             txt = job.line_at(bi)
             num = f'{bi + 1:4d}'
+            if job.resume_plan:
+                # Resumed job: original file line first (what --resume-line takes; '   ·' on
+                # generated preamble lines), then this program's own block number.
+                ol  = job.orig_line_at(bi)
+                num = f'{"·" if ol is None else ol:>4}  {num}'
             if bi == idx:
                 self._put(win, r, 0, f' ▶ {num}  {txt}', CP(_CP_ACTIVE) | BOLD)
             elif bi < idx:

@@ -67,6 +67,15 @@ class ResumePlan:
     safe_z: Optional[float]
     plunge_feed: Optional[float]
     notes: list = field(default_factory=list)
+    tail_idx: int = 0                     # 0-based original block that follows the preamble
+
+    def orig_line(self, idx: int) -> Optional[int]:
+        """1-based line in the original file of resumed block *idx* (0-based); None for a
+        generated preamble line or an index outside the program."""
+        n = len(self.preamble)
+        if idx < n or idx >= len(self.blocks):
+            return None
+        return self.tail_idx + 1 + (idx - n)
 
     def summary(self) -> list:
         out = []
@@ -268,7 +277,7 @@ def resume_plan(
         n, what = rp.unsupported
         raise ResumeError(f"{what} at line {n + 1} cannot be replayed: resume after it is unsupported")
     if not st.moved:
-        plan = ResumePlan(list(blocks), line, idx + 1, [], walked, {}, None, None)
+        plan = ResumePlan(list(blocks), line, idx + 1, [], walked, {}, None, None, tail_idx=0)
         plan.notes.append("no motion before this line, so the whole program is sent unchanged")
         return plan
 
@@ -325,7 +334,7 @@ def resume_plan(
         raise NCLintError(new, warnings)
     start = {a: st.pos[a] for a in AXES if st.pos[a] is not None and (a != 'A' or rp.uses_a)}
     return ResumePlan(new, line, idx + 1, pre_lines, walked, start, z_clear,
-                      descent if st.pos['Z'] < z_clear else None, notes)
+                      descent if st.pos['Z'] < z_clear else None, notes, tail_idx=idx)
 
 
 def _first_motion(blocks: Sequence[bytes], idx: int):
