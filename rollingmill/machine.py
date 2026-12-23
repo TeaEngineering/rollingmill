@@ -302,8 +302,13 @@ class MDX40A:
         self._state = MachineState()
         self._last_ping_word: Optional[int] = None   # most recent GET 0x0001 (uint32 LE); see is_busy
         self._spindle_last_read_at: float = 0.0
-        self._spindle_speed_pct: int = 100   # cached spindle override %
-        self._cutting_feed_pct: int = 100    # cached cutting feed override %
+        # Cached override %. The firmware keeps its overrides across app restarts, so
+        # these start at 100 only as a fallback and are seeded from the first state
+        # block (bytes 28 / 26); after that they track our own SETs, which the state
+        # block lags by a poll.
+        self._spindle_speed_pct: int = 100
+        self._cutting_feed_pct: int = 100
+        self._overrides_synced = False
         self._spindle_range: Optional[tuple] = None          # (speed_min, speed_max) uint32 pair from GET 0x3005
         self._spindle_live_speed: Optional[int] = None       # latest GET 0x3003 uint32 — current spindle/feed speed
         self._spindle_target_rpm: int = SPINDLE_RPM_MIN  # host-side target RPM; pushed to the mill with SET 0x3006
@@ -729,8 +734,8 @@ class MDX40A:
         """Set cutting feed rate override % (10–200).
 
         RE: send_feed_rate_0x307 @ 0041c320.  SET 0x0307 with 1-byte value.
-        VPanel only sends this on button press; we send 100% at startup so the
-        firmware isn't left at some unknown default.
+        VPanel only sends this on button press. The firmware keeps the value across
+        restarts, so the cache is seeded from the state block rather than reset.
         """
         pct = max(10, min(200, int(pct)))
         self._cutting_feed_pct = pct
@@ -1504,6 +1509,11 @@ class MDX40A:
                 return None
             s = _decode_state(data)
             self._state = s
+            if not self._overrides_synced and len(data) >= 29:
+                if 10 <= s.spindle_pct <= 200 and 10 <= s.feed_pct <= 200:
+                    self._overrides_synced = True
+                    self._spindle_speed_pct = s.spindle_pct
+                    self._cutting_feed_pct = s.feed_pct
             return s
         except usb.core.USBTimeoutError:
             log.debug("State read timeout")
