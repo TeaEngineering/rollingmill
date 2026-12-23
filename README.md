@@ -85,6 +85,21 @@ The interactive TUI exposes the following keybindings:
 | <kbd>x</kbd> | step — send one block; or, while running, stop after the current block |
 
 
+Resuming a job part-way
+-----
+
+    $ rollingmill --file part.nc --resume-line 615
+
+starts the job at line 615 instead of the top, for picking up after a stop or a snapped bit. The blocks before that line are replayed in memory (units, distance mode, plane, work offset, feed, spindle, tool position) and replaced by a short preamble: restore that state, rapid up to a clearance Z, move across to the X/Y the program had reached, and descend in Z at the program's own plunge feed. The original blocks from line 615 on are then sent unchanged. The plan is shown in the log pane, and nothing moves until you press <kbd>r</kbd>.
+
+If line 615 is inside something that can't be joined mid-way (cutter compensation, a canned cycle, or a position that isn't known yet), the start is walked back block by block to the nearest line where it can, and the log says how far and why. Resume is refused if G92 or G50/G51 appear before the line, or if the line is past the program's `M30`.
+
+* `--resume-safe-z Z` sets the clearance height (default: the highest `G00` Z in the program, which the program itself already uses).
+* `--resume-plunge-feed F` sets the descent feed.
+* `python -m rollingmill.resume part.nc 615 -o resumed.nc` writes the rewritten program out so you can read it first.
+
+Check the tool, Z0 and work offset are the same as the original run: nothing can detect that they moved.
+
 Gotchas/Notes using the mill
 -----
 
