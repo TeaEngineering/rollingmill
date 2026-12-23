@@ -10,8 +10,9 @@ from shapely.geometry import LineString, Polygon, box
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
+from rollingmill.cam import paths as pth
 from rollingmill.cam.ir import Builder, OpPlan
-from rollingmill.cam.layers import LayerGeom, load_layer, svg_size_mm
+from rollingmill.cam.layers import LayerGeom, load_chains, load_layer, svg_size_mm
 from rollingmill.tools import Tool
 
 OP_TYPES = ("facing", "vcarve", "pocket", "profile", "roundover")
@@ -38,6 +39,15 @@ class Context:
         key = (name, tuple(elements or ()), tuple(exclude or ()))
         if key not in self._geoms:
             self._geoms[key] = load_layer(
+                self.svg, self.page_h, self.svg_origin[0], self.svg_origin[1], name, elements, exclude
+            )
+        return self._geoms[key]
+
+    def chains(self, name: str | None, elements=None, exclude=None) -> list:
+        """Closed line/arc contours of a layer (see :func:`rollingmill.cam.layers.load_chains`)."""
+        key = ("chains", name, tuple(elements or ()), tuple(exclude or ()))
+        if key not in self._geoms:
+            self._geoms[key] = load_chains(
                 self.svg, self.page_h, self.svg_origin[0], self.svg_origin[1], name, elements, exclude
             )
         return self._geoms[key]
@@ -495,17 +505,49 @@ def plan_pocket(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
 # --- Profile --------------------------------------------------------------------------
 
 
-def _tabbed_points(ring, z: float, floor: float, tabs: dict):
-    """Ring vertices as (x, y, z) with ``count`` tabs: z rises to ``floor`` over a 45 deg ramp, holds for ``width``.
+def _finishing_chains(op: dict, ctx: Context, what: str) -> list:
+    """The layer's closed contours for an arc-preserving operation, or a clear error (no polygon fallback)."""
+    chains = ctx.chains(op.get("layer"), op.get("elements"), op.get("exclude"))
+    if not chains:
+        raise ValueError(f"{op['id']}: layer {op.get('layer')!r} has no closed shapes to {what}")
+    try:
+        pth.check_disjoint(chains, f"{op['id']}: layer {op.get('layer')!r}")
+    except pth.UnsupportedGeometry as e:
+        raise ValueError(str(e)) from None
+    return chains
 
-    Breakpoints are inserted exactly at every tab edge (rings often have long straight edges with no
-    vertex inside a tab), so each tab is always cut.
-    """
-    seg = [math.dist(ring[i], ring[i + 1]) for i in range(len(ring) - 1)]
-    total = sum(seg)
+
+def _offset(op: dict, chain, d: float):
+    try:
+        return pth.offset_chain(chain, d)
+    except pth.UnsupportedGeometry as e:
+        raise ValueError(f"{op['id']}: {e}") from None
+
+
+def _oriented(chain, conventional: bool):
+    """Climb milling runs outside contours clockwise (the chain is counter-clockwise), conventional the reverse."""
+    return chain if conventional else pth.reverse(chain)
+
+
+def _poly(chains):
+    return unary_union([Polygon(pth.flatten(c, 0.02)).buffer(0) for c in chains])
+
+
+def _emit_seg(b: Builder, s, z: float) -> None:
+    x, y = pth.seg_end(s)
+    if isinstance(s, pth.Line):
+        b.line(x, y, z)
+    else:
+        b.arc(x, y, z, s.cx, s.cy, s.sw < 0)
+
+
+def _tab_depth(total: float, z: float, floor: float, tabs: dict):
+    """z along a contour with ``count`` tabs: rises to ``floor`` over a ramp (45 deg by default), holds ``width``.
+
+    Returns ``(z_at(s), marks)`` where ``marks`` are the distances at which z changes slope."""
     n, w = int(tabs.get("count", 4)), float(tabs.get("width", 6.0))
     h = max(0.01, floor - z) if floor > z else 0.01  # rise
-    ramp = float(tabs.get("ramp", h))  # horizontal length of each ramp (default 45 deg)
+    ramp = float(tabs.get("ramp", h))  # horizontal length of each ramp
     centers = [(k + 0.5) * total / n for k in range(n)]
 
     def zf(sv: float) -> float:
@@ -518,24 +560,10 @@ def _tabbed_points(ring, z: float, floor: float, tabs: dict):
                 best = max(best, z + (floor - z) * (1 - (d - w / 2) / ramp))
         return best
 
-    marks = {0.0, total}
+    marks = []
     for c in centers:
-        marks |= {c - w / 2 - ramp, c - w / 2, c + w / 2, c + w / 2 + ramp}
-    cum = [0.0]
-    for d in seg:
-        cum.append(cum[-1] + d)
-    marks |= set(cum)
-    out = []
-    j = 0
-    for sv in sorted(m for m in marks if -1e-9 <= m <= total + 1e-9):
-        while j < len(seg) - 1 and cum[j + 1] < sv - 1e-12:
-            j += 1
-        t = 0.0 if seg[j] == 0 else min(1.0, max(0.0, (sv - cum[j]) / seg[j]))
-        a, b = ring[j], ring[j + 1]
-        pt = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
-        if not out or math.dist(out[-1][:2], pt) > 1e-6:
-            out.append((pt[0], pt[1], zf(sv)))
-    return out
+        marks += [c - w / 2 - ramp, c - w / 2, c + w / 2, c + w / 2 + ramp]
+    return zf, [m for m in marks if 0.0 < m < total]
 
 
 def plan_profile(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
@@ -543,44 +571,65 @@ def plan_profile(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
     if tool.type not in ("end_mill", "bull_nose"):
         raise ValueError(f"{op['id']}: profile needs a flat end mill, got {tool.type}")
     plan, b = _new_plan(op, ctx, tool, op.get("label") or f"Profile {op.get('layer')} ({op.get('side', 'outside')})")
-    g = ctx.layer(op.get("layer"), op.get("elements"), op.get("exclude"))
-    shapes = g.shapes
-    if shapes.is_empty:
-        raise ValueError(f"{op['id']}: layer {op.get('layer')!r} has no closed shapes to profile")
-    plan.regions["target"] = shapes
+    chains = _finishing_chains(op, ctx, "profile")
+    plan.regions["target"] = _poly(chains)
     side = op.get("side", "outside")
     r = tool.diameter_mm / 2 + float(op.get("allowance", 0.0))
-    off = shapes.buffer(r, join_style="round") if side == "outside" else shapes.buffer(-r, join_style="round") if side == "inside" else shapes
+    d = -r if side == "outside" else r if side == "inside" else 0.0  # left of a CCW chain is its inside
+    loops = [_offset(op, c, d) for c in chains]
     depth = op.get("depth", "through")
     depth = ctx.thickness + float(op.get("breakthrough", 0.3)) if depth == "through" else float(depth)
     if depth > ctx.thickness + 1.0:
         plan.warnings.append(f"depth {depth:.2f} mm is deeper than the stock ({ctx.thickness:.2f} mm)")
-    plan.regions["toolpath"] = off
+    plan.regions["toolpath"] = _poly(loops)
     tabs = op.get("tabs")
     floor = -(min(depth, ctx.thickness) - float(tabs["height"])) if tabs else None  # tab = `height` of stock left
     stepdown = _step(op, tool, 1.0)
     levels = _levels(depth, stepdown)
-    rings = _rings(off, cw=not op.get("conventional", False))
-    for ri, ring in enumerate(rings):
+    conventional = bool(op.get("conventional", False))
+    ramp_deg = float(op.get("ramp_deg", 45.0))
+    if not 1.0 <= ramp_deg <= 90.0:
+        raise ValueError(f"{op['id']}: ramp_deg must be between 1 and 90, got {ramp_deg:g}")
+    tan = math.tan(math.radians(ramp_deg))
+    clearance = min(ctx.z_safe, 0.5)
+    for ri, loop in enumerate(loops):
+        loop = _oriented(loop, conventional)
+        total = pth.chain_len(loop)
+        straight = max((s for s in loop if isinstance(s, pth.Line)), key=pth.seg_len, default=None)
+        deepest = [clearance] + levels
+        ramps = [(deepest[k] - deepest[k + 1]) / tan if ramp_deg < 90 else 0.0 for k in range(len(levels))]
+        if straight is not None:
+            usable = pth.seg_len(straight) - 2.0 - max(ramps)
+            spacing = usable / max(1, len(levels) - 1)  # spread the ramps along the longest straight edge
+            if usable > 0:
+                loop = pth.rotate_start(loop, pth.seg_pt(straight, min(0.5, 1.0 / pth.seg_len(straight))))
+            else:
+                plan.warnings.append(f"loop {ri + 1}: the longest straight edge is too short to space the ramps; they bunch up")
+                spacing = 0.01 * total
+        else:
+            spacing = 0.01 * total  # no straight edge: move each ramp on by 1% of the contour
+            plan.warnings.append(f"loop {ri + 1} has no straight edge; ramps are spaced by 1% of its length instead")
+        if b.pos and straight is None:
+            loop = pth.rotate_start(loop, b.pos[:2])
+        canon, shift = loop, 0.0  # tabs are fixed to the canonical loop; each level restarts `shift` mm further on
         for li, z in enumerate(levels):
             b.group(f"loop {ri + 1} level {li + 1}/{len(levels)}", "contour")
-            ring = _rotate_to(ring, b.pos[:2]) if (b.pos and li == 0) else ring if li else ring
-            tabbed = tabs is not None and z < floor - 1e-9
-            if tabbed:
-                zs = _tabbed_points(ring, z, floor, tabs)
-                start = zs[0]
-                if b.pos is None or li == 0:
-                    b.move_to_xy(start[0], start[1])
-                    b.rapid(start[0], start[1], min(ctx.z_safe, 0.5))
-                    b.plunge_to(start[2])
-                elif abs(b.pos[2] - start[2]) > 1e-9:
-                    b.plunge_to(start[2])
-                for x, y, zz in zs[1:]:
-                    b.line(x, y, zz)
-            else:
-                _cut_ring(b, ring, z)
+            this = pth.rotate_by(canon, shift)
+            z_from = clearance if li == 0 else b.pos[2]
+            ramp = (z_from - z) / tan if ramp_deg < 90 else 0.0
+            advance = max(spacing, ramp)
+            floor_fn, marks = None, ()
+            if tabs is not None and z < floor - 1e-9:
+                zf, tab_marks = _tab_depth(total, z, floor, tabs)
+                off = shift
+                floor_fn = lambda sv, zf=zf, off=off, tot=total: zf((sv + off) % tot)  # noqa: E731
+                marks = [(m - off) % total for m in tab_marks]
+            _ramped_loop(b, this, z_from, z, ramp, advance, first_step=(li == 0), floor_fn=floor_fn, marks_extra=marks)
+            shift += min(advance, total / 2.0)
         b.retract()
-    plan.notes.append(f"{len(rings)} loop(s), {len(levels)} level(s), side={side}")
+    arcs = sum(isinstance(s, pth.Arc) for lp in loops for s in lp)
+    plan.notes.append(f"{len(loops)} loop(s), {len(levels)} level(s), side={side}; exact contour of {arcs} arc(s) and "
+                      f"{sum(len(lp) for lp in loops) - arcs} line(s)")
     if tabs:
         plan.notes.append(f"{tabs.get('count', 4)} tabs, {tabs.get('width', 6)} mm wide, {tabs['height']} mm high")
     return plan
@@ -732,6 +781,48 @@ def plan_facing(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
 # --- Roundover -------------------------------------------------------------------------
 
 
+def _ramped_loop(
+    b: Builder, loop, z_from: float, z: float, ramp: float, advance: float, first_step: bool,
+    floor_fn=None, marks_extra=(),
+) -> None:
+    """Cut a closed loop going from ``z_from`` down to ``z`` along its first ``ramp`` mm, never plunging.
+
+    The loop is run once with z falling linearly over the ramp, then the ramp stretch is cut again at full depth, so
+    the pass finishes the ramp as it closes the loop. The pass carries on along its own (already cut) path until it is
+    ``advance`` mm past where it started; that is where the next step begins, so the ramps are spread out along the
+    edge instead of stacking up in one place.
+
+    ``floor_fn(s)`` (tabs) is the shallowest z allowed at distance ``s`` along ``loop``; ``marks_extra`` are the
+    distances where it changes slope, so the loop is split exactly there."""
+    start = pth.seg_start(loop[0])
+    if first_step:
+        b.move_to_xy(*start)
+        b.rapid(start[0], start[1], z_from)  # z_from is the clearance height: the first ramp starts there
+    elif b.pos is not None and math.dist(b.pos[:2], start) > 1e-6:
+        b.line(start[0], start[1], z_from)  # small sideways link at the previous depth
+    total = pth.chain_len(loop)
+    ramp = min(ramp, total / 2.0)
+    advance = min(max(advance, ramp), total / 2.0)
+
+    def z_at(sv: float) -> float:
+        r = z if ramp <= 1e-9 else z_from + (z - z_from) * min(1.0, sv / ramp)
+        return r if floor_fn is None else max(r, floor_fn(sv))
+
+    def z_full(sv: float) -> float:
+        return z if floor_fn is None else max(z, floor_fn(sv))
+
+    if ramp <= 1e-9 and b.pos is not None and b.pos[2] > z + 1e-9:
+        b.plunge_to(z)
+    marks = [m for m in (ramp, advance, *marks_extra) if m > 1e-9]
+    pieces = pth.split_at(loop, marks)
+    for piece, _s0, s1 in pieces:
+        _emit_seg(b, piece, z_at(s1))
+    for piece, _s0, s1 in pieces:  # again at full depth: finishes the ramp, then moves on to the next start
+        if s1 > advance + 1e-9:
+            break
+        _emit_seg(b, piece, z_full(s1))
+
+
 def plan_roundover(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
     tool = ctx.tool(op)
     if tool.type != "ball_nose":
@@ -741,10 +832,8 @@ def plan_roundover(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
     rb = tool.diameter_mm / 2
     if R + rb > ctx.thickness:
         plan.warnings.append(f"roundover radius + ball radius ({R + rb:.1f} mm) exceeds stock thickness {ctx.thickness} mm")
-    g = ctx.layer(op.get("layer"), op.get("elements"), op.get("exclude"))
-    shapes = g.shapes
-    if shapes.is_empty:
-        raise ValueError(f"{op['id']}: layer {op.get('layer')!r} has no closed shapes")
+    chains = _finishing_chains(op, ctx, "round over")
+    shapes = _poly(chains)
     plan.regions["target"] = shapes
     step_deg = float(op.get("step_deg", 5.0))
     n = max(2, math.ceil(90.0 / step_deg))
@@ -754,16 +843,42 @@ def plan_roundover(op: dict, ctx: Context, prior: dict[str, OpPlan]) -> OpPlan:
         dist = R - (R + rb) * math.sin(th)  # tool-centre offset inside the edge (negative = outside)
         z = -R + (R + rb) * math.cos(th) - rb
         spots.append((th, dist, z))
-    rings_seen = None
-    for k, (th, dist, z) in enumerate(spots):
-        off = shapes.buffer(-dist, join_style="round")
-        if off.is_empty:
-            continue
-        rings_seen = rings_seen or off
-        for ring in _rings(off, cw=not op.get("conventional", False)):
+    conventional = bool(op.get("conventional", False))
+    ramp_deg = float(op.get("ramp_deg", 45.0))
+    if not 1.0 <= ramp_deg <= 90.0:
+        raise ValueError(f"{op['id']}: ramp_deg must be between 1 and 90, got {ramp_deg:g}")
+    # every offset is computed before any move is written, so an unsupported shape aborts the whole operation
+    steps = [[_offset(op, c, dist) for c in chains] for _th, dist, _z in spots]
+    clearance = min(ctx.z_safe, 0.5)
+    zs = [clearance] + [z for _th, _dist, z in spots]  # the first ramp comes down from just above the surface
+    ramp_len = [(zs[k] - zs[k + 1]) / math.tan(math.radians(ramp_deg)) if ramp_deg < 90 else 0.0 for k in range(len(spots))]
+    for ci in range(len(chains)):
+        loops = [_oriented(steps[k][ci], conventional) for k in range(len(spots))]
+        straight = max((s for s in loops[0] if isinstance(s, pth.Line)), key=pth.seg_len, default=None)
+        total = pth.chain_len(loops[0])
+        if straight is not None:
+            usable = pth.seg_len(straight) - 2.0 - max(ramp_len)
+            spacing = usable / max(1, len(spots) - 1)  # spread the ramps over the whole straight edge
+            if usable <= 0:
+                plan.warnings.append(
+                    f"contour {ci + 1}: the longest straight edge ({pth.seg_len(straight):.1f} mm) is too short to space "
+                    "the ramps; they bunch together and may run round the corners"
+                )
+                spacing = 0.01 * total
+        else:
+            spacing = 0.01 * total  # no straight edge: move each ramp on by 1% of the contour
+            plan.warnings.append(f"contour {ci + 1} has no straight edge; ramps are spaced by 1% of its length instead")
+        for k, (th, _dist, z) in enumerate(spots):
             b.group(f"step {k + 1}/{len(spots)} ({math.degrees(th):.0f} deg)", "step")
-            ring = _rotate_to(ring, b.pos[:2]) if b.pos else ring
-            _cut_ring(b, ring, z)
+            loop = loops[k]
+            if k == 0:
+                if straight is not None:
+                    loop = pth.rotate_start(loop, pth.seg_pt(straight, min(0.5, 1.0 / pth.seg_len(straight))))
+                elif b.pos:
+                    loop = pth.rotate_start(loop, b.pos[:2])
+            else:
+                loop = pth.rotate_start(loop, b.pos[:2])
+            _ramped_loop(b, loop, zs[k], z, ramp_len[k], spacing, first_step=(k == 0))
         b.retract()
     plan.regions["toolpath"] = shapes.buffer(R, join_style="round")
     plan.notes.append(

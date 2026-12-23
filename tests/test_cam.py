@@ -33,6 +33,12 @@ def project(tmp_path):
         "svg": "a.svg",
         "output": "nc",
         "stock": {"width": 60, "height": 40, "thickness": 12},
+        # self-contained: do not depend on whatever is in the user's ~/.rollingmill/tools.json
+        "tools": [
+            {"id": "ball_3mm", "name": "3mm ball", "type": "ball_nose", "diameter_mm": 3.0, "length_mm": 38.0,
+             "flute_length_mm": 12.0, "shank_diameter_mm": 3.175, "flutes": 2, "firmware_slot": 2,
+             "feed_mm_min": 400.0, "plunge_feed_mm_min": 80.0, "spindle_rpm": 12000},
+        ],
         "operations": [
             {"id": "carve", "type": "vcarve", "layer": "groove", "tool": "vbit_90", "max_depth": 2},
             {"id": "clear", "type": "pocket", "region": {"from_vcarve": "carve"}, "tool": "end_2mm", "stepdown": 1},
@@ -173,6 +179,93 @@ def test_every_tab_is_cut_even_on_long_straight_edges(project):
         plateaus += up and not on
         on = up
     assert plateaus == 4
+
+
+def test_profile_and_roundover_keep_the_svg_arcs_as_arcs(project):
+    plans = {p.id: p for p in Project.load(project).plan_all()}
+    for pid in ("round", "cut"):
+        kinds = [m.kind for m in plans[pid].moves]
+        assert kinds.count("arc") >= 4, pid  # the four rx=4 corners, exactly, on every pass
+    # roundover pass at theta=90: tool centre 1.5 mm outside the wall, so the corner arc radius is 4 + 1.5
+    radii = {round(math.hypot(m.x - m.cx, m.y - m.cy), 2) for m in plans["round"].moves if m.kind == "arc"}
+    assert 5.5 in radii, radii
+
+
+def test_roundover_ramps_down_instead_of_plunging(project):
+    d = json.loads(project.read_text())
+    d["operations"][2]["ramp_deg"] = 30
+    project.write_text(json.dumps(d))
+    plan = {p.id: p for p in Project.load(project).plan_all()}["round"]
+    assert sum(m.kind == "rapid" for m in plan.moves) == 3  # one approach for the whole loop, not one per step
+    prev, descents = None, []
+    for m in plan.moves[2:]:
+        if prev and m.kind == "line" and m.z < prev.z - 1e-6:
+            descents.append(math.degrees(math.atan2(prev.z - m.z, math.hypot(m.x - prev.x, m.y - prev.y))))
+        prev = m
+    assert descents and max(descents) == pytest.approx(30.0, abs=0.1)  # nothing steeper than the ramp angle
+    # the very first entry is angled too: no purely vertical move anywhere in the operation
+    assert not any(a.kind == "line" and (a.x, a.y) == (c.x, c.y) and c.z < a.z - 1e-6
+                   for a, c in zip(plan.moves, plan.moves[1:], strict=False))
+
+
+def test_profile_ramps_in_and_keeps_tabs_fixed_between_levels(project):
+    d = json.loads(project.read_text())
+    d["operations"][-1]["tabs"] = {"count": 4, "width": 4, "height": 1}
+    d["operations"][-1]["ramp_deg"] = 30
+    project.write_text(json.dumps(d))
+    cut = {p.id: p for p in Project.load(project).plan_all()}["cut"]
+    assert not any(a.kind == "line" and (a.x, a.y) == (c.x, c.y) and c.z < a.z - 1e-6
+                   for a, c in zip(cut.moves, cut.moves[1:], strict=False))  # no vertical plunge anywhere
+    floor = -(12 - 1)
+    for g in sorted({m.group for m in cut.moves})[-2:]:  # the last two levels are both below the tab floor
+        ms = [m for m in cut.moves if m.group == g]
+        assert sum(abs(c.z - floor) < 1e-6 and abs(a.z - floor) > 1e-6 for a, c in zip(ms, ms[1:], strict=False)) == 4
+
+
+def test_arcs_under_tabs_become_helices(project):
+    d = json.loads(project.read_text())
+    d["operations"][-1]["tabs"] = {"count": 3, "width": 5, "height": 1}
+    project.write_text(json.dumps(d))
+    cut = {p.id: p for p in Project.load(project).plan_all()}["cut"]
+    last = [m for m in cut.moves if m.group == max(mm.group for mm in cut.moves)]
+    assert sum(m.kind == "arc" for m in last) >= 4
+    zs = {round(m.z, 3) for m in last if m.kind == "arc"}
+    assert len(zs) > 1  # arcs that cross a tab ramp change z along the arc
+
+
+def _write_svg_project(tmp_path, body, op):
+    (tmp_path / "a.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" '
+        'width="60mm" height="40mm" viewBox="0 0 60 40">'
+        f'<g id="g" inkscape:groupmode="layer" inkscape:label="g">{body}</g></svg>'
+    )
+    prj = {
+        "svg": "a.svg", "output": "nc", "stock": {"width": 60, "height": 40, "thickness": 12},
+        "tools": [{"id": "e2", "name": "2mm", "type": "end_mill", "diameter_mm": 2.0, "length_mm": 38.0,
+                   "flute_length_mm": 10.0, "shank_diameter_mm": 3.175, "flutes": 2, "firmware_slot": 1,
+                   "feed_mm_min": 400.0, "plunge_feed_mm_min": 80.0, "spindle_rpm": 12000}],
+        "operations": [dict(op, id="op", layer="g", tool="e2")],
+    }
+    f = tmp_path / "project.json"
+    f.write_text(json.dumps(prj))
+    return f
+
+
+def test_unsupported_regions_abort_instead_of_guessing(tmp_path):
+    nested = (
+        '<rect x="5" y="5" width="50" height="30" style="fill:#000"/>'
+        '<rect x="15" y="12" width="20" height="10" style="fill:none;stroke:#000;stroke-width:0.5"/>'
+    )
+    f = _write_svg_project(tmp_path, nested, {"type": "profile", "side": "outside", "depth": 3})
+    prj = Project.load(f)
+    prj.plan_all()
+    assert "nest" in prj.errors["op"]
+    # an inside profile that is narrower than the tool cannot be offset
+    thin = '<rect x="5" y="5" width="1.5" height="30" style="fill:#000"/>'
+    f = _write_svg_project(tmp_path, thin, {"type": "profile", "side": "inside", "depth": 3})
+    prj = Project.load(f)
+    prj.plan_all()
+    assert "op" in prj.errors and "smaller than the offset" in prj.errors["op"] or "collapse" in prj.errors["op"]
 
 
 def test_rim_toolpath_decimates_dense_ring():

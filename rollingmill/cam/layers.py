@@ -92,3 +92,35 @@ def load_layer(
     return LayerGeom(
         unary_union(fill_polys) if fill_polys else Polygon(), closed, lines, max(widths) if widths else None
     )
+
+
+def load_chains(
+    svg_path: Path,
+    page_h: float,
+    x0: float,
+    y0: float,
+    layer: str | None,
+    elements: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> list:
+    """The closed contours of a layer as exact line/arc chains in machine mm, normalised counter-clockwise.
+
+    Used by the finishing operations (profile, roundover), which keep arcs as arcs instead of going through a
+    polygon. Filled shapes count as closed whatever their path ends with; stroke-only paths only when closed.
+    A filled element with several sub-paths (counters) is not simple, and the caller's disjointness check
+    rejects it."""
+    from rollingmill.cam import paths
+    from rollingmill.ops import vcarve
+
+    def flip(x: float, y: float) -> tuple[float, float]:
+        return (x0 + x, y0 + (page_h - y))
+
+    chains = []
+    for _svgelements, e in vcarve._svg_shapes(svg_path, layer, elements, exclude):
+        kind = vcarve._classify(e)
+        if kind is None:
+            continue
+        for chain, closed in paths.chains_from_shape(e, flip):
+            if (kind == "fill" or closed) and len(chain) >= 2:
+                chains.append(paths.ccw(chain))
+    return chains
