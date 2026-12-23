@@ -431,6 +431,12 @@ class CutJob:
         """True iff calling restart() would rewind a finished or failed job."""
         return self._state in (self.DONE, self.ERROR)
 
+    def orig_line_at(self, idx: int) -> Optional[int]:
+        """For a resumed job, the 1-based line of block *idx* in the original file (None for
+        preamble blocks, and for any job that was not resumed): the number to give
+        --resume-line to restart from that block."""
+        return self.resume_plan.orig_line(idx) if self.resume_plan else None
+
     def line_at(self, idx: int) -> str:
         """Return the decoded text of block *idx*, or '' if out of range."""
         if 0 <= idx < len(self._blocks):

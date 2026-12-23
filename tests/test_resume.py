@@ -141,3 +141,58 @@ def test_cutjob_from_bytes_resumes_and_keeps_the_plan():
     assert job.resume_plan.line == 14 and job.filename == 'part.nc (resume line 14)'
     assert job.total == len(job.resume_plan.blocks)
     assert CutJob.from_bytes(None, PROGRAM.encode(), 'part.nc').resume_plan is None
+
+
+def test_orig_line_maps_resumed_blocks_back_to_the_original_file():
+    plan = resume_plan(blocks(), 14)
+    n = len(plan.preamble)
+    assert n > 0
+    assert [plan.orig_line(i) for i in range(n)] == [None] * n          # generated lines
+    assert plan.orig_line(n) == 14                                      # first original block
+    assert plan.orig_line(len(plan.blocks) - 1) == len(blocks())        # last block
+    assert plan.orig_line(len(plan.blocks)) is None                     # past the end
+
+
+def test_orig_line_follows_a_walk_back_and_a_no_motion_resume():
+    prog = "G21\nG90\nS8000\nM03\nG00 Z5.0\nG00 X1.0 Y1.0\nG01 Z-1.0 F100.0\nG41 D1\nG01 X9.0 Y1.0\nG03 X9.0 Y5.0 I0.0 J2.0\nM05\nM30\n"
+    plan = resume_plan(blocks(prog), 10)
+    assert plan.line < 10                                               # walked back out of G41
+    assert plan.orig_line(len(plan.preamble)) == plan.line
+    same = resume_plan(blocks(), 3)
+    assert same.preamble == [] and same.orig_line(2) == 3               # unchanged program
+
+
+def test_cutjob_orig_line_at_is_none_unless_resumed():
+    assert CutJob.from_bytes(None, PROGRAM.encode(), 'p.nc').orig_line_at(5) is None
+    job = CutJob.from_bytes(None, PROGRAM.encode(), 'p.nc', resume_line=14)
+    n = len(job.resume_plan.preamble)
+    assert job.orig_line_at(n + 2) == 16 and job.orig_line_at(0) is None
+
+
+def _nc_panel_rows(monkeypatch, job):
+    import curses
+    from rollingmill import tui
+    monkeypatch.setattr(curses, 'color_pair', lambda n: 0)
+    rows = {}
+    app = object.__new__(tui.TUI)
+    app._cut_job = job
+    app._put = lambda win, y, x, text, attr=0: rows.__setitem__(y, text)
+    app._draw_nc_panel(None, 0, 40, 100)
+    return [rows[r] for r in sorted(rows) if r > 0]          # row 0 is the header
+
+
+def test_nc_panel_shows_original_line_then_block_number_when_resumed(monkeypatch):
+    job = CutJob.from_bytes(None, PROGRAM.encode(), 'p.nc', resume_line=14)
+    n = len(job.resume_plan.preamble)
+    body = _nc_panel_rows(monkeypatch, job)
+    # original block 14 sits at resumed block n+1: "<orig line>  <block no>  <gcode>"
+    assert body[n].split() == ['14', str(n + 1)] + job.line_at(n).split()
+    # generated preamble rows carry a placeholder instead of an original line number
+    assert body[0].split()[0].lstrip('▶') in ('·', '') and '·' in body[0]
+
+
+def test_nc_panel_layout_is_unchanged_for_a_normal_job(monkeypatch):
+    job = CutJob.from_bytes(None, PROGRAM.encode(), 'p.nc')
+    body = _nc_panel_rows(monkeypatch, job)
+    assert body[0] == ' ▶    1  ' + job.line_at(0)
+    assert body[1] == '      2  ' + job.line_at(1)
