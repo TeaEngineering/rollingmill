@@ -1264,6 +1264,43 @@ def _stroke_toolpaths(spec: StrokeSpec, opts: VCarveOpts) -> list[ToolPath]:
     return out
 
 
+def _resolve_fill_rings(rings, evenodd: bool = False):
+    """Rings of one filled element -> the rings of the region it actually fills, honouring ``fill-rule``.
+
+    Font outlines (especially variable fonts such as Cinzel) are built from *overlapping* contours: a serif drawn
+    over a stem, say. Under the default ``nonzero`` rule the overlap is simply filled, but treating every ring as
+    even-odd (a counter) cancels it out and leaves a hole in the letter. So: node all the ring boundaries, cut the
+    plane into faces, and keep the faces whose winding number is non-zero (or odd, for ``evenodd``)."""
+    if len(rings) < 2:
+        return rings
+    try:
+        from shapely.geometry import LinearRing, Polygon
+        from shapely.ops import polygonize, unary_union
+
+        lrs = [LinearRing(r) for r in rings if len(r) >= 3]
+        signs = [1 if lr.is_ccw else -1 for lr in lrs]
+        faces = list(polygonize(unary_union([lr for lr in lrs])))
+        polys = [Polygon(lr) for lr in lrs]
+        keep = []
+        for f in faces:
+            pt = f.representative_point()
+            inside = [(sg, pg.contains(pt)) for sg, pg in zip(signs, polys, strict=True)]
+            wind = sum(sg for sg, inn in inside if inn)
+            odd = sum(1 for _sg, inn in inside if inn) % 2 == 1
+            if odd if evenodd else wind != 0:
+                keep.append(f)
+        if not keep:
+            return rings
+        merged = unary_union(keep)
+        out = []
+        for g in getattr(merged, "geoms", [merged]):
+            out.append(list(g.exterior.coords))
+            out += [list(h.coords) for h in g.interiors]
+        return out
+    except Exception:  # noqa: BLE001 - leave odd geometry as it was rather than lose the element
+        return rings
+
+
 def parse_svg_features(
     svg_path: Path, opts: VCarveOpts
 ) -> tuple[set[str], list[StrokeSpec], list[tuple[str, list[list[tuple[float, float]]]]]]:
@@ -1280,6 +1317,7 @@ def parse_svg_features(
         if kind == "fill":
             eid = e.values.get("id") or f"fill{len(fill_elems)}"
             rings = [pts for pts, _cf in _flatten(e, opts.medial_step_mm) if len(pts) >= 3]
+            rings = _resolve_fill_rings(rings, str(e.values.get("fill-rule") or "").strip() == "evenodd")
             if rings:
                 fill_elems.append((eid, rings))
         elif kind == "stroke":

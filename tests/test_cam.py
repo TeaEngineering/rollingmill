@@ -329,6 +329,18 @@ def test_vcarve_in_a_pocket_hops_low_between_grooves(tmp_path):
     assert any("no earlier pocket" in n for n in high.notes)
 
 
+def test_overlapping_contours_in_one_fill_are_merged_not_cancelled(tmp_path):
+    """Fonts draw a serif over a stem as overlapping contours: nonzero fills the overlap, even-odd would punch a hole."""
+    def area(rule):
+        d = "M 5 5 H 25 V 25 H 5 Z M 15 15 H 35 V 35 H 15 Z"  # two squares, same direction, overlapping 10x10
+        body = f'<path id="p" d="{d}" style="fill:#000;fill-rule:{rule}"/>'
+        f = _write_svg_project(tmp_path, body, {"type": "pocket", "depth": 1})
+        return Project.load(f).context().layer("g").shapes.area
+
+    assert area("nonzero") == pytest.approx(400 + 400 - 100, abs=1.0)
+    assert area("evenodd") == pytest.approx(400 + 400 - 2 * 100, abs=1.0)
+
+
 def test_separate_pockets_are_cut_one_after_another(tmp_path):
     body = ('<rect x="5" y="5" width="12" height="12" style="fill:#000"/>'
             '<rect x="40" y="5" width="12" height="12" style="fill:#000"/>')
