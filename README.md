@@ -81,8 +81,13 @@ The interactive TUI exposes the following keybindings:
 
 | Key | Action |
 |-----|--------|
-| <kbd>r</kbd> | run — stream the file continuously to the end |
-| <kbd>x</kbd> | step — send one block; or, while running, stop after the current block |
+| <kbd>r</kbd> | run — stream the file continuously to the end; when parked, resume |
+| <kbd>x</kbd> | step — send one block; or, while running, hold |
+| <kbd>p</kbd> | park — raise Z and stop the spindle so you can step away; <kbd>r</kbd> resumes |
+
+**Hold** (<kbd>x</kbd> while running): stops after the current block. The spindle stays on and the tool stays in the cut, so <kbd>x</kbd> single-steps and <kbd>r</kbd> carries on. Don't leave a spinning cutter held in the material for long.
+
+**Park** (<kbd>p</kbd>, while running or held): the header shows `PARKING, please wait` while no more blocks are sent and the mill finishes what it has already accepted. Once `CMD_MOVE` and `MOVING` have both been clear for a couple of seconds, Z is raised to machine Z0 (top of travel) and the spindle is stopped, and the panel shows `PARKED`. While parked the motion keys work again, so you can jog or move to the View position. <kbd>r</kbd> then resumes: the program is rewritten to resume from the first line that had not been executed (the same plan as `--resume-line`), so it carries on from wherever you left the tool. The move back is done at machine Z0, which is always clear of the work: the host lifts to Z0 if you had jogged down, moves across to the restart X/Y there (`MOVING TO RESTART POINT` in the header), and only then sends the program, which rapids down to the clearance Z and makes the slow final descent. If no safe resume plan exists (for example a `G92` earlier in the file) the job stays parked and the log says why. <kbd>q</kbd> aborts a job at any point.
 
 
 Resuming a job part-way
@@ -90,7 +95,7 @@ Resuming a job part-way
 
     $ rollingmill --file part.nc --resume-line 615
 
-starts the job at line 615 instead of the top, for picking up after a stop or a snapped bit. The blocks before that line are replayed in memory (units, distance mode, plane, work offset, feed, spindle, tool position) and replaced by a short preamble: restore that state, rapid up to a clearance Z, move across to the X/Y the program had reached, and descend in Z at the program's own plunge feed. The original blocks from line 615 on are then sent unchanged. The plan is shown in the log pane, and nothing moves until you press <kbd>r</kbd>.
+starts the job at line 615 instead of the top, for picking up after a stop or a snapped bit. The blocks before that line are replayed in memory (units, distance mode, plane, work offset, feed, spindle, tool position) and replaced by a short preamble: restore that state, rapid down to a clearance Z, and descend in Z at the program's own plunge feed. Before the preamble is sent, the host moves the tool across to the X/Y the program had reached at machine Z0 (top of travel, always clear of the work), so the traverse never happens at cutting height. The original blocks from line 615 on are then sent unchanged. The plan is shown in the log pane, and nothing moves until you press <kbd>r</kbd>.
 
 If line 615 is inside something that can't be joined mid-way (cutter compensation, a canned cycle, or a position that isn't known yet), the start is walked back block by block to the nearest line where it can, and the log says how far and why. Resume is refused if G92 or G50/G51 appear before the line, or if the line is past the program's `M30`.
 
