@@ -172,7 +172,7 @@ def _key_label(key: int) -> str:
 # Keys that would send motion / spindle / origin commands; ignored while an NC job streams.
 _JOB_BLOCKED_KEYS = frozenset(
     [curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_UP, curses.KEY_DOWN]
-    + [ord(c) for c in 'aAzZ[]sSdD<>mMtTpP'])
+    + [ord(c) for c in 'aAzZ[]sSdD<>mMtT'])
 
 
 class TUI:
@@ -346,6 +346,18 @@ class TUI:
                     self._annotate_nc_key('r', 'RUN', job)
                     job.run()
                     return
+                if job.can_resume:
+                    self._annotate_nc_key('r', 'RESUME', job)
+                    why = job.resume()
+                    if why:
+                        log.warning("Cannot resume: %s", why)
+                        self.annotate(f"KEY r  resume refused: {why}")
+                    else:
+                        plan = job.resume_plan
+                        log.info("Resuming from original line %d", plan.line)
+                        for ln in plan.summary():
+                            log.info("%s", ln)
+                    return
                 if job.can_restart:
                     self._annotate_nc_key('r', 'RESTART', job)
                     job.restart()
@@ -355,10 +367,18 @@ class TUI:
                     self._annotate_nc_key('x', 'STEP', job)
                     job.step()
                     return
-                if job.can_pause:
-                    self._annotate_nc_key('x', 'STOP', job)
-                    job.pause()
+                if job.can_hold:
+                    self._annotate_nc_key('x', 'HOLD', job)
+                    log.info("Hold requested, waiting for moves to drain")
+                    log.warning("Job held: the spindle is still on and the tool is in the cut; "
+                                "p parks it (raise Z, spindle off)")
+                    job.hold()
                     return
+            if key in (ord('p'), ord('P')) and job.can_park:
+                self._annotate_nc_key('p', 'PARK', job)
+                log.info("Park requested, waiting for moves to drain")
+                job.park()
+                return
 
         # While an NC job is streaming (RUN or STEP), the mill is executing our
         # blocks inside an open NC bracket. Anything that sends its own motion,
@@ -433,8 +453,6 @@ class TUI:
                 log.warning("Close the NC job and stop jogging/drilling before changing the command mode")
             else:
                 self._cmd_open_dialog()
-        elif key in (ord('p'), ord('P')):
-            self._m.fetch_axis_snapshot()
 
     # ── Command mode dialog ('n' key) ─────────────────────────────────────────
 
@@ -626,9 +644,11 @@ class TUI:
         always lists exactly the keys that currently do something."""
         parts = []
         if job.can_run:     parts.append('r run')
+        if job.can_resume:  parts.append('r resume')
         if job.can_restart: parts.append('r restart')
         if job.can_step:    parts.append('x step')
-        if job.can_pause:   parts.append('x stop')
+        if job.can_hold:    parts.append('x hold')
+        if job.can_park:    parts.append('p park')
         parts.append('q quit')
         return '  '.join(parts)
 
@@ -1470,7 +1490,9 @@ class TUI:
         st    = job.state
         pct   = int(100 * idx / total) if total else 0
 
-        mode_lbl = st.upper()
+        mode_lbl = ('PARKING, please wait' if st == CutJob.PARKING
+                    else 'MOVING TO RESTART POINT' if job.approaching
+                    else 'HOLD' if job.held else st.upper())
 
         bar_w  = max(4, min(20, cols // 5))
         filled = int(bar_w * idx / total) if total else 0

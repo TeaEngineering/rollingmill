@@ -68,6 +68,7 @@ class ResumePlan:
     plunge_feed: Optional[float]
     notes: list = field(default_factory=list)
     tail_idx: int = 0                     # 0-based original block that follows the preamble
+    wcs: Optional[int] = None             # G54..G59 in force at the resume point (None: whatever is active)
 
     def orig_line(self, idx: int) -> Optional[int]:
         """1-based line in the original file of resumed block *idx* (0-based); None for a
@@ -88,7 +89,7 @@ class ResumePlan:
         if self.start:
             xyz = '  '.join(f"{a} {_fmt(v)}" for a, v in self.start.items())
             out.append(f"  tool goes to {xyz}"
-                       + (f" via Z {_fmt(self.safe_z)}" if self.safe_z is not None else '')
+                       + (f" via machine Z0, then Z {_fmt(self.safe_z)}" if self.safe_z is not None else '')
                        + (f", descends at F{_fmt(self.plunge_feed)}" if self.plunge_feed else ''))
         out += [f"  note: {n}" for n in self.notes]
         return out
@@ -334,7 +335,7 @@ def resume_plan(
         raise NCLintError(new, warnings)
     start = {a: st.pos[a] for a in AXES if st.pos[a] is not None and (a != 'A' or rp.uses_a)}
     return ResumePlan(new, line, idx + 1, pre_lines, walked, start, z_clear,
-                      descent if st.pos['Z'] < z_clear else None, notes, tail_idx=idx)
+                      descent if st.pos['Z'] < z_clear else None, notes, tail_idx=idx, wcs=st.wcs)
 
 
 def _first_motion(blocks: Sequence[bytes], idx: int):

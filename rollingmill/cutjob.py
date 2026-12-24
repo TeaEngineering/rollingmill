@@ -12,20 +12,23 @@ once per main-loop tick (~100 ms in the TUI). Typical use::
     # main loop calls job.service() each tick; it polls the NC bytes-
     # processed counter and, on ack, parks (STEP) or sends the next (RUN).
     job.run()                 # switch to continuous mode
-    job.pause()               # stop after the in-flight block — park in STEP
+    job.hold()                # stop after the in-flight block — park in STEP, spindle on
+    job.park()                # drain, raise Z, spindle off; then job.resume() rebuilds and runs
     ...
     job.restart()             # after DONE/ERROR, rewind to block 0
 
 UI code should not branch on `state` directly. Instead, use the
-`can_run` / `can_step` / `can_pause` / `can_restart` predicates to gate
+`can_run` / `can_step` / `can_hold` / `can_park` / `can_resume` / `can_restart` predicates to gate
 keys and to generate hint text — that keeps the state semantics inside
 this module rather than scattered across callers.
 
 State model:
-  state ∈ {IDLE, STEP, RUN, DONE, ERROR}
+  state ∈ {IDLE, STEP, RUN, PARKING, PARKED, DONE, ERROR}
     IDLE  — constructed but not started; no bracket open
     STEP  — interactive; one block per next_block()
     RUN   — continuous; service() auto-advances after each ack
+    PARKING — park asked for: the mill finishes its buffer, then Z goes up and the spindle stops
+    PARKED  — bracket closed, Z up, spindle off; manual moves allowed; resume() continues
     DONE  — all blocks sent; bracket closed
     ERROR — aborted or USB/firmware failure; bracket closed
 
@@ -41,6 +44,7 @@ Wire model (RE'd from VP_MDX40A — see docs/sending-nc-code.md):
     NC buffer would overflow.
 """
 
+import logging
 import os
 import re
 import time
@@ -49,6 +53,8 @@ from typing import Optional, Sequence
 
 from . import machine as _machine
 from . import sleep_inhibit
+
+log = logging.getLogger(__name__)
 
 
 # ── NC syntax checks ─────────────────────────────────────────────────────────
@@ -288,6 +294,8 @@ class CutJob:
     IDLE  = 'idle'
     STEP  = 'step'
     RUN   = 'run'
+    PARKING = 'parking'   # park asked for: draining the mill's buffer, then raising Z and stopping the spindle
+    PARKED  = 'parked'    # bracket closed, Z up, spindle off; manual moves allowed; r resumes
     DONE  = 'done'
     ERROR = 'error'
 
@@ -298,6 +306,20 @@ class CutJob:
     # for A) since the last restart: only a mill that is neither consuming nor
     # moving counts as stuck.
     _MOTION_RESET_MM = 1.0
+
+    # Parking. The mill executes a buffer of already-accepted blocks, so a park is only
+    # complete once CMD_MOVE and MOVING have both been clear for _PAUSE_SETTLE_S (CMD_MOVE
+    # can blink off inside a healthy job, so one clear sample is not enough). Z is then
+    # raised to machine Z0 (top of travel) and the spindle stopped.
+    _PAUSE_SETTLE_S = 2.0
+    _RAISE_SETTLE_S = 0.5
+    _RAISE_TIMEOUT  = 120.0
+    _Z_TOP_TOL_MM   = 0.05
+    _XY_TOL_MM      = 0.05
+
+    # Resuming. Moves at machine Z0 (top of travel) never hit the work, so the first move to the
+    # restart X/Y is done by the host at machine Z0 before any NC is sent; the program's own
+    # preamble then rapids down to the clearance Z and makes the slow final descent.
 
     # ── Construction ──────────────────────────────────────────────────────────
 
@@ -317,6 +339,15 @@ class CutJob:
         self._run_t0: Optional[float] = None  # monotonic start of the current RUN stretch
         self._estimate_s: Optional[float] = None
         self.resume_plan = None              # set by from_bytes when resuming part-way
+        self._source_blocks = blocks         # the file as loaded: what a resume plan is built from
+        self._base_name = filename
+        self._resume_opts: dict = {}         # safe_z / plunge_feed given for the first resume
+        self._pause_phase: Optional[str] = None
+        self._held = False                   # STEP reached by hold() rather than by stepping from IDLE
+        self._approach: Optional[str] = None   # None | 'lift' | 'xy': host-side move to the restart point
+        self._approach_target: Optional[tuple] = None   # machine (x, y, a) of the restart point
+        self._phase_t0: Optional[float] = None       # monotonic: start of the current phase
+        self._clear_since: Optional[float] = None    # monotonic: when the bits we wait on last went clear
 
     @classmethod
     def from_bytes(cls, machine: _machine.MDX40A, data: bytes, filename: str = '',
@@ -333,6 +364,8 @@ class CutJob:
         :mod:`rollingmill.resume`). The plan is kept on ``job.resume_plan``.
         """
         blocks = load_nc_blocks(data)
+        source = blocks
+        base_name = filename
         plan = None
         if resume_line is not None:
             from .resume import resume_plan
@@ -342,6 +375,9 @@ class CutJob:
             filename = f"{filename} (resume line {plan.line})"
         job = cls(machine, blocks, filename)
         job.resume_plan = plan
+        job._source_blocks = source
+        job._base_name = base_name
+        job._resume_opts = {'safe_z': resume_safe_z, 'plunge_feed': resume_plunge_feed}
         return job
 
     @classmethod
@@ -391,7 +427,7 @@ class CutJob:
 
     @property
     def elapsed_s(self) -> float:
-        """Wall-clock seconds spent streaming (RUN state); paused / stepping time is not counted."""
+        """Wall-clock seconds spent streaming (RUN state); held / parked / stepping time is not counted."""
         live = time.monotonic() - self._run_t0 if self._run_t0 is not None else 0.0
         return self._elapsed_acc + live
 
@@ -417,14 +453,30 @@ class CutJob:
     @property
     def in_progress(self) -> bool:
         """True while the job has started streaming and not finished (STEP or RUN): an NC bracket is
-        open on the machine. A job that is loaded but not started (IDLE) or already finished
-        (DONE/ERROR) is not in progress, so setup actions such as the Z0 probe are fine."""
-        return self._state in (self.STEP, self.RUN)
+        open on the machine (a park still in progress counts: the mill is still cutting). A job
+        that is loaded but not started (IDLE), parked, or already finished (DONE/ERROR) is not
+        in progress, so setup actions such as the Z0 probe and manual moves are fine."""
+        return self._state in (self.STEP, self.RUN, self.PARKING)
 
     @property
-    def can_pause(self) -> bool:
-        """True iff calling pause() would stop a running job."""
+    def can_hold(self) -> bool:
+        """True iff calling hold() would stop a running job after its in-flight block."""
         return self._state == self.RUN
+
+    @property
+    def can_park(self) -> bool:
+        """True iff calling park() would start parking the job (running, or held / stepping)."""
+        return self._state in (self.RUN, self.STEP)
+
+    @property
+    def held(self) -> bool:
+        """True while the job sits in STEP because the operator held it mid-run."""
+        return self._held and self._state == self.STEP
+
+    @property
+    def can_resume(self) -> bool:
+        """True iff calling resume() would restart a parked job."""
+        return self._state == self.PARKED
 
     @property
     def can_restart(self) -> bool:
@@ -454,9 +506,12 @@ class CutJob:
         if not self.can_run:
             return
         self._state = self.RUN
+        self._held = False
         if self._run_t0 is None:
             self._run_t0 = time.monotonic()
         if not self._in_flight:
+            if self._idx == 0 and self._begin_approach():
+                return
             self._send_next_or_finish()
 
     def step(self) -> None:
@@ -467,12 +522,65 @@ class CutJob:
         self._state = self.STEP
         self._send_next_or_finish()
 
-    def pause(self) -> None:
-        """Stop a running job: the in-flight block completes, then parks in STEP."""
-        if not self.can_pause:
+    def hold(self) -> None:
+        """Hold a running job: the in-flight block completes, then the job sits in STEP with
+        the spindle still on and the tool where it is. step() sends single blocks from here and
+        run() carries on; park() takes the tool out of the cut."""
+        if not self.can_hold:
             return
         self._state = self.STEP
+        self._held = True
         self._stop_clock()
+
+    def park(self) -> None:
+        """Park the job. No new blocks are sent; the in-flight block is acked, the mill is left
+        to finish everything it has already accepted, then Z is raised to machine Z0 and the
+        spindle stopped (see ``service``). The state is PARKING until that is done, then PARKED,
+        from which resume() rebuilds the program."""
+        if not self.can_park:
+            return
+        self._state = self.PARKING
+        self._pause_phase = 'drain'
+        self._clear_since = None
+        self._held = False
+        self._stop_clock()          # the mill is finishing its buffer, but the operator has stopped the job
+
+    def _next_source_line(self) -> int:
+        """1-based line of the original file holding the first block not yet executed."""
+        plan = self.resume_plan
+        if plan is None:
+            return self._idx + 1
+        line = plan.orig_line(self._idx)
+        return plan.line if line is None else line     # None: parked inside the generated preamble
+
+    def resume(self) -> Optional[str]:
+        """Continue a parked job: rebuild the program to resume from the first block that was
+        not executed (see :mod:`rollingmill.resume`), then run it.
+
+        Returns None on success, or a message (the job stays PARKED) if no safe resume plan
+        can be made.
+        """
+        if not self.can_resume:
+            return None
+        from .resume import ResumeError, resume_plan
+        line = self._next_source_line()
+        try:
+            plan = resume_plan(self._source_blocks, line, **{k: v for k, v in self._resume_opts.items()
+                                                              if v is not None})
+        except (ResumeError, ValueError) as exc:
+            return str(exc)
+        self._blocks      = plan.blocks
+        self.resume_plan  = plan
+        self._filename    = f"{self._base_name} (resume line {plan.line})"
+        self._idx         = 0
+        self._estimate_s  = None
+        self._error       = None
+        self._in_flight   = False
+        self._pause_phase = None
+        self._approach    = None
+        self._state       = self.STEP         # run() takes it from here
+        self.run()
+        return None
 
     def restart(self) -> None:
         """Rewind to block 0 and return to IDLE. Only allowed when DONE/ERROR
@@ -490,6 +598,7 @@ class CutJob:
     def abort(self) -> None:
         """Stop immediately and enter ERROR state. Always allowed."""
         self._error     = 'aborted'
+        self._approach  = None
         self._in_flight = False
         self._state     = self.ERROR
         self._close_bracket()
@@ -504,16 +613,22 @@ class CutJob:
         ack-handler chaining the next send (RUN).
         """
         if not self._in_flight:
+            if self._state == self.PARKING:
+                self._service_pausing()
+            elif self._approach and self._state == self.RUN:
+                self._service_approach()
             return
         v = self._m.get_nc_bytes_processed()
         if v >= 0 and v == self._wait_expected:
             self._in_flight = False
             self._idx += 1
-            if self._state == self.RUN:
-                self._send_next_or_finish()
-            elif self._idx >= len(self._blocks):
-                self._state = self.DONE
+            if self._idx >= len(self._blocks):
+                self._state = self.DONE          # the last block went out before the pause took hold
                 self._close_bracket()
+            elif self._state == self.RUN:
+                self._send_next_or_finish()
+            elif self._state == self.PARKING:
+                self._clear_since = None
             return
         # Counter not yet at expected — check if the firmware has flagged an
         # error (e.g. illegal block, wrong command-set mode). The error bit
@@ -532,6 +647,129 @@ class CutJob:
             self._set_error(
                 f"timeout waiting for NC counter (have {v}, expected {self._wait_expected})"
             )
+
+    # ── Pausing ───────────────────────────────────────────────────────────────
+
+    def _service_pausing(self) -> None:
+        """drain → (close bracket, raise Z to machine 0) → spindle off → PARKED."""
+        now = time.monotonic()
+        st = self._m.state
+        if self._pause_phase == 'drain':
+            busy = (not st.ready) or bool(st.flags & (_machine.FLAG_CMD_MOVE | _machine.FLAG_MOVING))
+            if busy:
+                self._clear_since = None
+                return
+            if self._clear_since is None:
+                self._clear_since = now
+            if now - self._clear_since < self._PAUSE_SETTLE_S:
+                return
+            self._close_bracket()
+            self._clear_since = None
+            if st.z_mm < -self._Z_TOP_TOL_MM:
+                self._m.move_to_machine_pos(st.x_mm, st.y_mm, 0.0, st.a_deg)
+                self._pause_phase = 'raise'
+                self._phase_t0 = now
+            else:
+                self._pause_phase = 'stop'
+        if self._pause_phase == 'raise':
+            up   = st.z_mm >= -self._Z_TOP_TOL_MM
+            idle = not (st.flags & (_machine.FLAG_MOVING | _machine.FLAG_CMD_MOVE))
+            if up and idle:
+                if self._clear_since is None:
+                    self._clear_since = now
+                if now - self._clear_since >= self._RAISE_SETTLE_S:
+                    self._pause_phase = 'stop'
+            else:
+                self._clear_since = None
+                if now - (self._phase_t0 or now) > self._RAISE_TIMEOUT:
+                    self._set_error("timeout raising Z while pausing")
+                    return
+        if self._pause_phase == 'stop':
+            self._m.spindle_off()
+            self._pause_phase = None
+            self._state = self.PARKED
+            self._stop_clock()
+
+    # ── Approach to the restart point (resumed jobs) ──────────────────────────
+
+    @property
+    def approaching(self) -> bool:
+        """True while the host is moving the tool to the restart X/Y at machine Z0."""
+        return self._approach is not None
+
+    def _restart_target(self) -> Optional[tuple]:
+        """Machine (x, y, a) of the resume point, or None if it cannot be worked out."""
+        plan = self.resume_plan
+        if plan is None or 'X' not in plan.start or 'Y' not in plan.start:
+            return None
+        if plan.wcs is not None:
+            origin = self._m.get_wcs_origin(3 + (plan.wcs - 54))     # G54..G59 = slots 3..8
+        else:
+            # No G54-G59 in force: the program's coordinates are machine coordinates. The WCS
+            # selected in the UI only changes the position display and plays no part here.
+            origin = (0.0, 0.0, 0.0, 0.0)
+        if origin is None:
+            return None
+        ox, oy, _, oa = origin
+        a = plan.start.get('A')
+        return (ox + plan.start['X'], oy + plan.start['Y'],
+                oa + a if a is not None else self._m.state.a_deg)
+
+    def _begin_approach(self) -> bool:
+        """Start the machine-Z0 move to the restart point. False if there is nothing to do
+        (not a resumed job) or it cannot be computed, in which case the program's own
+        preamble does the move."""
+        if self.resume_plan is None or not self.resume_plan.start:
+            return False
+        target = self._restart_target()
+        if target is None:
+            log.warning("Resume: cannot work out the restart point in machine coordinates; "
+                                 "the program will move there itself at the clearance Z")
+            return False
+        st = self._m.state
+        self._approach_target = target
+        self._phase_t0 = time.monotonic()
+        self._clear_since = None
+        if st.z_mm < -self._Z_TOP_TOL_MM:
+            self._approach = 'lift'
+            self._m.move_to_machine_pos(st.x_mm, st.y_mm, 0.0, st.a_deg)
+        else:
+            self._approach = 'xy'
+            self._m.move_to_machine_pos(target[0], target[1], 0.0, target[2])
+        return True
+
+    def _settled(self, now: float, ok: bool) -> bool:
+        """True once *ok* has held, with the mill's move bits clear, for _RAISE_SETTLE_S."""
+        st = self._m.state
+        idle = not (st.flags & (_machine.FLAG_MOVING | _machine.FLAG_CMD_MOVE))
+        if ok and idle:
+            if self._clear_since is None:
+                self._clear_since = now
+            return now - self._clear_since >= self._RAISE_SETTLE_S
+        self._clear_since = None
+        return False
+
+    def _service_approach(self) -> None:
+        """lift Z to machine 0 (if it is below) → move X/Y/A there at Z0 → send the program."""
+        now = time.monotonic()
+        st = self._m.state
+        tx, ty, ta = self._approach_target
+        if self._approach == 'lift':
+            if self._settled(now, st.z_mm >= -self._Z_TOP_TOL_MM):
+                self._approach = 'xy'
+                self._phase_t0 = now
+                self._clear_since = None
+                self._m.move_to_machine_pos(tx, ty, 0.0, ta)
+        elif self._approach == 'xy':
+            there = (abs(st.x_mm - tx) <= self._XY_TOL_MM and abs(st.y_mm - ty) <= self._XY_TOL_MM
+                     and abs(st.a_deg - ta) <= self._XY_TOL_MM and st.z_mm >= -self._Z_TOP_TOL_MM)
+            if self._settled(now, there):
+                self._approach = None
+                self._send_next_or_finish()
+                return
+        if self._approach and now - (self._phase_t0 or now) > self._RAISE_TIMEOUT:
+            self._approach = None
+            self._set_error("timeout moving to the restart point at machine Z0")
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
@@ -583,6 +821,7 @@ class CutJob:
 
     def _set_error(self, msg: str) -> None:
         self._error     = msg
+        self._approach  = None
         self._in_flight = False
         self._state     = self.ERROR
         self._close_bracket()
